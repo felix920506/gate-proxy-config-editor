@@ -1,0 +1,14 @@
+{
+  "name": "gate-lite-config-editor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Static web editor for Gate proxy lite-mode routes",
+  "exports": "./src/gate-lite-config.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "yaml": "2.6.1"
+  }
+}
