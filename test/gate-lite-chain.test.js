@@ -4,7 +4,7 @@ import { createModel, createRoute, cloneModel, modelToInput, renderConfigYaml, d
 import * as YAML from 'yaml';
 import {
   analyzeChain, downstreamFirst, hostMatches, normalizeAddress, firstMatchingRoute,
-  linkedProxy, setLink, pruneLinks,
+  linkedProxy, setLink, pruneLinks, flattenChain,
 } from '../src/gate-lite-chain.js';
 
 /** Route spec: { host, backend, proxyProtocol, to: { [backend]: proxyId } } */
@@ -168,4 +168,72 @@ test('downstreamFirst orders targets before their upstreams', () => {
   assert.ok(order.indexOf('eu') < order.indexOf('edge'));
   assert.ok(order.indexOf('us') < order.indexOf('edge'));
   assert.deepEqual(downstreamFirst(['a', 'b'], [{ from: 'a', to: 'b' }, { from: 'b', to: 'a' }]).length, 2);
+});
+
+const summary = (model) => model.routes.map((r) => `${r.hosts.join(',')} > ${r.backends.join(',')}${r.proxyProtocol ? ' pp' : ''}`);
+
+test('flattenChain merges the rear routes in place of the linking route', () => {
+  const edge = proxy('edge', [], [
+    { host: 'direct.example.com', backend: '10.0.9.9:25565' },
+    { host: ['play.example.com', '*.mini.example.com'], backend: 'eu:25565', proxyProtocol: true, to: { 'eu:25565': 'eu' } },
+    { host: '*', backend: 'fallback:25565' },
+  ]);
+  const eu = proxy('eu', [], [
+    { host: 'a.mini.example.com', backend: '10.0.1.4:25565' },
+    { host: '*.example.com', backend: '10.0.1.3:25565', proxyProtocol: true, cachePingTTL: '30s' },
+    { host: 'play.example.com', backend: '10.0.1.2:25565' }, // shadowed by the route above
+    { host: 'other.net', backend: '10.0.1.5:25565' }, // not forwarded by edge
+  ], { acceptProxyProtocol: true });
+  eu.model.routes[1].extra = { cachePingTTL: '30s' };
+
+  const r = flattenChain(edge, eu);
+  assert.equal(r.canFlatten, true);
+  assert.deepEqual(summary(r.model), [
+    'direct.example.com > 10.0.9.9:25565',
+    'a.mini.example.com > 10.0.1.4:25565',
+    'play.example.com,*.mini.example.com > 10.0.1.3:25565 pp',
+    '* > fallback:25565',
+  ]);
+  assert.deepEqual(r.model.routes[2].extra, { cachePingTTL: '30s' });
+  assert.deepEqual(r.replaced, [{ routeIndex: 1, newRoutes: 2 }]);
+  // Front settings are kept; the input is not modified.
+  assert.equal(r.model.acceptProxyProtocol, false);
+  assert.equal(edge.model.routes.length, 3);
+  assert.ok(r.notes.some((n) => n.level === 'info' && /connect to .*10\.0\.1\.4/.test(n.message)));
+  assert.ok(!r.notes.some((n) => n.level !== 'info'), JSON.stringify(r.notes));
+
+  // The flattened front no longer links to eu.
+  assert.deepEqual(analyzeChain([{ ...edge, model: r.model }, eu]).links, []);
+});
+
+test('flattenChain: wildcards, unrouted hosts, further links, mixed and impossible cases', () => {
+  // "*" on the front, narrower routes on the rear; rear links on to a third proxy.
+  const front = proxy('front', [], [{ host: '*', backend: 'rear:1', to: { 'rear:1': 'rear' } }]);
+  const rear = proxy('rear', [], [
+    { host: 'h3.leafcreate.net', backend: '172.20.1.53:25001' },
+    { host: '*.games.net', backend: 'deep:1', to: { 'deep:1': 'deep' } },
+  ]);
+  const r = flattenChain(front, rear);
+  assert.deepEqual(summary(r.model), ['h3.leafcreate.net > 172.20.1.53:25001', '*.games.net > deep:1']);
+  assert.equal(linkedProxy(r.model.routes[1], 'deep:1'), 'deep', 'links behind the rear proxy are kept');
+  assert.ok(r.notes.some((n) => n.level === 'warning' && /fall through/.test(n.message)));
+
+  // Front host inside a rear wildcard; a host the rear doesn't route at all.
+  const f2 = proxy('f2', [], [{ host: ['play.a.com', 'x.b.com'], backend: 'rear:1', to: { 'rear:1': 'rear' } }]);
+  const r2 = proxy('rear', [], [{ host: '*.a.com', backend: 'game:1' }]);
+  const out = flattenChain(f2, r2);
+  assert.deepEqual(summary(out.model), ['play.a.com > game:1']);
+  assert.ok(out.notes.some((n) => /no route for "x\.b\.com"/.test(n.message)));
+
+  // Mixed backends: left unchanged, nothing else to flatten -> refused.
+  const mixed = proxy('m', [], [{ host: 'a.com', backend: ['rear:1', 'other:1'], to: { 'rear:1': 'rear' } }]);
+  const res = flattenChain(mixed, r2);
+  assert.equal(res.canFlatten, false);
+  assert.ok(res.notes.some((n) => /can't be flattened/.test(n.message)));
+
+  // Rear disabled, or leading back to the front.
+  const off = proxy('rear', [], [{ host: '*', backend: 'x:1' }], { enabled: false });
+  assert.equal(flattenChain(front, off).canFlatten, false);
+  const back = proxy('rear', [], [{ host: '*', backend: 'front:1', to: { 'front:1': 'front' } }]);
+  assert.equal(flattenChain(front, back).canFlatten, false);
 });

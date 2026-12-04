@@ -32,6 +32,7 @@ import {
   targetKey,
   normalizeAddress,
   proxyAddresses,
+  flattenChain,
 } from './gate-lite-chain.js';
 
 const WORKSPACE_KEY = 'gate-lite-editor:workspace:v2';
@@ -88,6 +89,15 @@ const els = {
   reviewBody: $('#review-body'),
   reviewError: $('#review-error'),
   reviewApply: $('#review-apply'),
+  flattenBtn: $('#btn-flatten'),
+  flattenDialog: $('#flatten-dialog'),
+  flattenFront: $('#flatten-front'),
+  flattenRear: $('#flatten-rear'),
+  flattenPreview: $('#flatten-preview'),
+  flattenRemove: $('#flatten-remove'),
+  flattenRemoveField: $('#flatten-remove-field'),
+  flattenRemoveLabel: $('#flatten-remove-label'),
+  flattenApply: $('#flatten-apply'),
 };
 
 // Workspace. Each proxy:
@@ -656,6 +666,7 @@ function renderChainPanel() {
   const show = proxies.length > 1;
   els.chainPanel.hidden = !show;
   if (!show) return;
+  els.flattenBtn.hidden = !chain.links.some((l) => l.from !== l.to);
 
   const errors = chain.issues.filter((i) => i.level === 'error').length;
   const warnings = chain.issues.length - errors;
@@ -1191,6 +1202,126 @@ async function applyReview() {
   if (err.status === 401) handleApiError(err, p);
 }
 
+// ---------------------------------------------------------------------------
+// Flatten two chained proxies into the front one
+// ---------------------------------------------------------------------------
+
+let flattenState = null;
+
+const chainLinks = () => analyzeChain(chainInput()).links.filter((l) => l.from !== l.to);
+
+function openFlattenDialog() {
+  const links = chainLinks();
+  const fronts = [...new Set(links.map((l) => l.from))];
+  if (!fronts.length) return;
+  const front = fronts.includes(activeId) ? activeId : fronts[0];
+  els.flattenFront.replaceChildren(...fronts.map((id) => option(id, proxyName(byId(id)), { selected: id === front })));
+  fillFlattenRear();
+  els.flattenRemove.checked = false;
+  renderFlattenPreview();
+  els.flattenDialog.showModal();
+}
+
+function fillFlattenRear() {
+  const front = els.flattenFront.value;
+  const previous = els.flattenRear.value;
+  const rears = [...new Set(chainLinks().filter((l) => l.from === front).map((l) => l.to))];
+  els.flattenRear.replaceChildren(...rears.map((id) => option(id, proxyName(byId(id)))));
+  if (rears.includes(previous)) els.flattenRear.value = previous;
+}
+
+function routeLine(route, index, className = null) {
+  const targets = [...new Set(route.backends.map((b) => linkedProxy(route, b)).filter((id) => byId(id)))];
+  return el('li', className,
+    el('span', 'tree-index', `#${index + 1}`),
+    describeRoute(route),
+    targets.length ? el('span', 'muted', ` (leads into ${targets.map((id) => proxyName(byId(id))).join(', ')})`) : null);
+}
+
+function renderFlattenPreview() {
+  const front = byId(els.flattenFront.value);
+  const rear = byId(els.flattenRear.value);
+  if (!front || !rear) return;
+  const input = chainInput();
+  const result = flattenChain(input.find((x) => x.id === front.id), input.find((x) => x.id === rear.id));
+  flattenState = { frontId: front.id, rearId: rear.id, result };
+
+  // Which routes go and which come in.
+  const replaced = new Set(result.replaced.map((r) => r.routeIndex));
+  const addedIndexes = new Set();
+  let k = 0;
+  front.model.routes.forEach((_, i) => {
+    const entry = result.replaced.find((r) => r.routeIndex === i);
+    if (!entry) {
+      k += 1;
+      return;
+    }
+    for (let j = 0; j < entry.newRoutes; j += 1) addedIndexes.add(k + j);
+    k += entry.newRoutes;
+  });
+
+  const level = (n) => (n.level === 'error' ? 'error' : n.level === 'warning' ? 'warning' : 'info');
+  const body = [];
+  if (result.notes.length) {
+    body.push(el('ul', 'issues', ...result.notes.map((n) => issueItem({
+      level: level(n),
+      message: n.routeIndex == null || /^Route \d/.test(n.message) ? n.message : `Route ${n.routeIndex + 1}: ${n.message}`,
+    }))));
+  }
+  if (result.canFlatten) {
+    body.push(
+      el('h4', null, `${proxyName(front)} now`),
+      el('ol', 'flatten-routes', ...front.model.routes.map((r, i) => routeLine(r, i, replaced.has(i) ? 'removed' : null))),
+      el('h4', null, `${proxyName(front)} after flattening`),
+      el('ol', 'flatten-routes', ...result.model.routes.map((r, i) => routeLine(r, i, addedIndexes.has(i) ? 'added' : null))),
+    );
+    if (isServer(front)) {
+      body.push(el('p', 'hint', `${proxyName(front)} is managed by a server: its file is only written after you click Review & apply.`));
+    }
+  }
+  els.flattenPreview.replaceChildren(...body);
+
+  // The rear proxy can only go if nothing else still sends players to it.
+  const after = analyzeChain(input.map((x) => (x.id === front.id ? { ...x, model: result.model } : x)));
+  const stillUsed = [...new Set(after.links.filter((l) => l.to === rear.id && l.from !== rear.id).map((l) => proxyName(byId(l.from))))];
+  els.flattenRemoveField.hidden = !result.canFlatten;
+  els.flattenRemove.disabled = stillUsed.length > 0;
+  if (stillUsed.length) els.flattenRemove.checked = false;
+  els.flattenRemoveLabel.textContent = stillUsed.length
+    ? `Keep ${proxyName(rear)} in the workspace (still used by ${stillUsed.join(', ')})`
+    : `Also remove ${proxyName(rear)} from the workspace${isServer(rear) ? ' (its file on the server is not changed)' : ''}`;
+  els.flattenApply.disabled = !result.canFlatten;
+}
+
+function applyFlatten() {
+  if (!flattenState?.result.canFlatten) return;
+  const { frontId, rearId, result } = flattenState;
+  const front = byId(frontId);
+  const rear = byId(rearId);
+  front.model = result.model;
+  front.pristine = false;
+  const removeRear = els.flattenRemove.checked && !els.flattenRemove.disabled;
+  if (removeRear) {
+    proxies = proxies.filter((p) => p.id !== rearId);
+    pruneAllLinks();
+  }
+  activeId = frontId;
+  els.flattenDialog.close();
+  saveWorkspace();
+  renderAll();
+  toast(`Merged ${proxyName(rear)} into ${proxyName(front)}${removeRear ? ` and removed ${proxyName(rear)}` : ''}.`
+    + (isServer(front) ? ' Review & apply to write it.' : ''));
+}
+
+els.flattenBtn.addEventListener('click', openFlattenDialog);
+els.flattenFront.addEventListener('change', () => {
+  fillFlattenRear();
+  renderFlattenPreview();
+});
+els.flattenRear.addEventListener('change', renderFlattenPreview);
+els.flattenApply.addEventListener('click', applyFlatten);
+$('#flatten-cancel').addEventListener('click', () => els.flattenDialog.close());
+
 els.reviewBtn.addEventListener('click', openReview);
 $('#review-cancel').addEventListener('click', () => els.reviewDialog.close());
 els.reviewApply.addEventListener('click', applyReview);
@@ -1285,6 +1416,8 @@ function importText(text, fileName) {
   const model = parseConfigYaml(text, YAML); // throws on invalid input
   if (els.importTarget.value === 'active' && !isServer(active())) {
     const p = active();
+    // The untouched example proxy takes the file's name, if it has a useful one.
+    if (p.pristine && nameFromFile(fileName) !== nextProxyName()) p.name = nameFromFile(fileName);
     Object.assign(p, { model: carryLinks(p.model, model), baseText: text, baseName: fileName });
     commit(true);
     return p;

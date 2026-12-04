@@ -34,7 +34,10 @@
     <section id="chain-panel" class="panel chain" aria-labelledby="chain-title" hidden>
       <div class="panel-head">
         <h2 id="chain-title">Chain overview</h2>
-        <span id="chain-summary" class="chain-summary"></span>
+        <div class="actions">
+          <span id="chain-summary" class="chain-summary"></span>
+          <button type="button" id="btn-flatten" class="small" title="Merge a proxy's routes into the proxy in front of it">Flatten…</button>
+        </div>
       </div>
       <p class="hint">How player traffic flows through your proxies. A backend you link to another proxy continues into that proxy's routes for the same host, because Gate lite forwards the hostname the player connected with.</p>
       <ul id="chain-issues" class="issues"></ul>
@@ -153,6 +156,30 @@
         <button type="submit" class="primary" id="connect-submit">Connect</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="flatten-dialog" class="wide" aria-labelledby="flatten-title">
+    <h2 id="flatten-title">Flatten two chained proxies</h2>
+    <p class="hint">The front proxy is kept. Each of its routes that leads into the rear proxy is replaced by the rear proxy's routes for the same hosts, so players go straight from the front proxy to the rear proxy's backends. The rear proxy itself is not changed.</p>
+    <div class="form-grid two">
+      <label class="field">
+        <span>Front proxy (kept)</span>
+        <select id="flatten-front"></select>
+      </label>
+      <label class="field">
+        <span>Rear proxy (merged into the front)</span>
+        <select id="flatten-rear"></select>
+      </label>
+    </div>
+    <div id="flatten-preview" class="review-body"></div>
+    <label class="check" id="flatten-remove-field">
+      <input type="checkbox" id="flatten-remove">
+      <span id="flatten-remove-label"></span>
+    </label>
+    <div class="actions end">
+      <button type="button" id="flatten-cancel">Cancel</button>
+      <button type="button" id="flatten-apply" class="primary">Flatten</button>
+    </div>
   </dialog>
 
   <dialog id="review-dialog" class="wide" aria-labelledby="review-title">

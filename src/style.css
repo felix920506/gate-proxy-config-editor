@@ -266,6 +266,14 @@ dialog textarea { resize: vertical; margin-bottom: 10px; }
   border: 1px solid var(--border); border-radius: var(--radius);
 }
 
+.form-grid.two { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); margin: 12px 0; }
+.form-grid.two select { font-size: 0.875rem; padding: 6px 8px; }
+.check { display: flex; gap: 8px; align-items: center; font-size: 0.875rem; margin-top: 12px; }
+.flatten-routes { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 0.82rem; }
+.flatten-routes li { padding: 4px 8px; border-radius: 6px; background: var(--surface-2); overflow-wrap: anywhere; }
+.flatten-routes li.removed { text-decoration: line-through; color: var(--danger); background: var(--error-bg); }
+.flatten-routes li.added { color: var(--accent-strong); background: rgb(34 197 94 / 0.12); }
+.flatten-routes .tree-index { margin-right: 6px; }
 .import-file { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 12px 0 8px; font-size: 0.85rem; }
 #import-dialog select { font-size: 0.875rem; padding: 6px 8px; }
 .meta-grid { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }

@@ -171,6 +171,33 @@ problems with the chain:
 Routes involved in a problem are flagged in the editor and on the tabs.
 Clicking a problem jumps to the route where it occurs.
 
+**Flattening.** **Flatten…** in the chain overview merges two chained proxies
+into one. Pick the front proxy (kept) and a rear proxy it links to. Each front
+route that leads into the rear proxy is replaced, in place, by the rear proxy's
+routes for the hosts it forwards, in the rear's order, so the first matching
+route is still the same one. The new routes keep the rear's backends, proxy
+protocol setting, other route settings and links, so a chain behind the rear
+proxy continues. The front keeps its own proxy-level settings. For example:
+
+| | Routes |
+|---|---|
+| front | `direct.example.com → 10.9.9.9`, `* → rear` |
+| rear | `h3.leafcreate.net → 172.20.1.53:25001`, `*.games.net → 172.20.1.60` |
+| front, flattened | `direct.example.com → 10.9.9.9`, `h3.leafcreate.net → 172.20.1.53:25001`, `*.games.net → 172.20.1.60` |
+
+The preview shows the routes before and after, plus anything that changes
+behaviour:
+- **Unrouted hosts:** hosts the rear proxy didn't route now fall through to the
+  front's later routes instead of being disconnected.
+- **Mixed routes:** a route that also sends players elsewhere can't be flattened
+  and is left unchanged.
+- **Direct connections:** the front proxy now connects to the rear's backends
+  directly, so it must be able to reach them.
+
+You can also remove the rear proxy from the workspace if nothing else still
+uses it. Its own config is never changed. For a server front proxy, the result
+is written only through **Review & apply**.
+
 **Saving the workspace.** The workspace is kept in this browser's local storage.
 **Save workspace** downloads it as JSON (proxies, routes, links and server URLs,
 never passwords) and **Load workspace…** restores it, e.g. on another machine.
@@ -232,7 +259,8 @@ each route as `route.targets` (`{ "host:port": proxyId }`); `setLink(route,
 backend, proxyId)` and `linkedProxy(route, backend)` manage them. Pass
 `analyzeChain([{ id, name, addresses, model }])` and it returns
 `{ links, issues, tree, proxyForAddress }`. `downstreamFirst(ids, links)` gives
-a safe order to apply changes in.
+a safe order to apply changes in, and `flattenChain(front, rear)` merges a rear
+proxy's routes into the front one (`{ model, replaced, notes, canFlatten }`).
 
 ## Tests
 

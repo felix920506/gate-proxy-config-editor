@@ -22,7 +22,7 @@
  * downstream's trusted proxies, and suggesting links the user may have missed.
  */
 import {
-  DEFAULT_MINECRAFT_PORT, DEFAULT_TRUSTED_PROXIES, ipInCidr, parseBackend, parseIp,
+  DEFAULT_MINECRAFT_PORT, DEFAULT_TRUSTED_PROXIES, cloneModel, createRoute, ipInCidr, parseBackend, parseIp,
 } from './gate-lite-config.js';
 
 /**
@@ -275,6 +275,115 @@ export function analyzeChain(proxies) {
   }));
 
   return { links, issues, tree, proxyForAddress };
+}
+
+/**
+ * Hosts of a front route that reach rear route `rearHosts`, in rear order.
+ * A rear pattern inside a front host (front `*`, rear `play.a.com`) keeps
+ * the rear pattern; a front host inside a rear pattern (front `play.a.com`,
+ * rear `*.a.com`) keeps the front host. Hosts already taken by an earlier
+ * rear route are skipped, as Gate would never reach the later one for them.
+ */
+function hostsThrough(frontHosts, rearHosts, taken) {
+  const out = [];
+  const add = (h) => {
+    const key = h.toLowerCase();
+    if (taken.has(key)) return;
+    taken.add(key);
+    out.push(h);
+  };
+  for (const p of rearHosts) {
+    if (frontHosts.some((h) => hostMatches(h, p))) add(p);
+    else for (const h of frontHosts) if (hostMatches(p, h)) add(h);
+  }
+  return out;
+}
+
+/**
+ * Flatten a two-proxy chain: merge the rear proxy's routes into the front
+ * proxy, replacing each front route that forwards to the rear proxy.
+ *
+ * `front` and `rear` are proxies as for analyzeChain ({ id, name, model }).
+ * The front model is not modified. Returns
+ *   { model,       // the new front model
+ *     replaced: [{ routeIndex, newRoutes: number }],  // front routes that were replaced
+ *     notes: [{ level: 'error'|'warning'|'info', routeIndex|null, message }],
+ *     canFlatten: boolean }
+ *
+ * For each replaced front route, the rear routes are copied in rear order,
+ * narrowed to the hosts the front route forwards. They keep the rear route's
+ * backends, proxy protocol setting, links and other settings, so any further
+ * chain behind the rear proxy is kept. The front route's own proxy protocol
+ * setting (front → rear) no longer applies.
+ */
+export function flattenChain(front, rear) {
+  const notes = [];
+  const note = (level, routeIndex, message) => notes.push({ level, routeIndex, message });
+  const model = cloneModel(front.model);
+  const fail = (message) => {
+    note('error', null, message);
+    return { model: cloneModel(front.model), replaced: [], notes, canFlatten: false };
+  };
+  if (front.id === rear.id) return fail('Choose two different proxies.');
+  if (!rear.model.enabled) return fail(`Lite mode is disabled on ${rear.name}, so it routes nothing that could be merged.`);
+  const loopsBack = rear.model.routes.some((r) => r.backends.some((b) => linkedProxy(r, b) === front.id));
+  if (loopsBack) return fail(`${rear.name} has routes that lead back into ${front.name}; flattening would make a loop.`);
+
+  const linksToRear = (r) => r.backends.filter((b) => linkedProxy(r, b) === rear.id);
+  const routes = [];
+  const replaced = [];
+  const backendsUsed = new Set();
+  front.model.routes.forEach((route, i) => {
+    const toRear = linksToRear(route);
+    if (!toRear.length) {
+      routes.push(route);
+      return;
+    }
+    if (toRear.length !== route.backends.length) {
+      note('warning', i, `Route ${i + 1} also sends players to backends outside ${rear.name} `
+        + `(${route.backends.filter((b) => !toRear.includes(b)).join(', ')}), so it can't be flattened and is left unchanged.`);
+      routes.push(route);
+      return;
+    }
+
+    const taken = new Set();
+    const merged = [];
+    for (const r of rear.model.routes) {
+      const hosts = hostsThrough(route.hosts, r.hosts, taken);
+      if (!hosts.length) continue;
+      const clash = Object.keys(route.extra).filter((k) => k in r.extra && JSON.stringify(route.extra[k]) !== JSON.stringify(r.extra[k]));
+      if (clash.length) {
+        note('info', i, `Route ${i + 1}: ${clash.join(', ')} taken from ${rear.name}'s route for ${hosts.join(', ')}.`);
+      }
+      merged.push(createRoute({
+        hosts,
+        backends: r.backends,
+        proxyProtocol: r.proxyProtocol,
+        extra: { ...route.extra, ...r.extra },
+        targets: r.targets,
+      }));
+      for (const b of r.backends) if (!linkedProxy(r, b)) backendsUsed.add(b);
+    }
+
+    for (const h of route.hosts) {
+      if (rear.model.routes.some((r) => r.hosts.some((p) => hostMatches(p, h)))) continue;
+      const partial = isWildcard(h) && rear.model.routes.some((r) => r.hosts.some((p) => hostMatches(h, p)));
+      note('warning', i, partial
+        ? `Hosts matching "${h}" that ${rear.name} doesn't route will now fall through to ${front.name}'s later routes (if any) instead of being disconnected by ${rear.name}.`
+        : `${rear.name} has no route for "${h}", so it is dropped. Players for it will now fall through to ${front.name}'s later routes (if any) instead of being disconnected by ${rear.name}.`);
+    }
+    if (!merged.length) note('warning', i, `Route ${i + 1} is removed: none of its hosts are routed by ${rear.name}.`);
+    replaced.push({ routeIndex: i, newRoutes: merged.length });
+    routes.push(...merged);
+  });
+
+  if (!replaced.length) return fail(`No route of ${front.name} is linked to ${rear.name} on all of its backends.`);
+  if (backendsUsed.size) {
+    note('info', null, `${front.name} will connect to ${[...backendsUsed].join(', ')} directly. `
+      + `Make sure it can reach them (they may be on ${rear.name}'s private network).`);
+  }
+  model.routes = routes.map((r) => createRoute(r));
+  return { model, replaced, notes, canFlatten: true };
 }
 
 /**
