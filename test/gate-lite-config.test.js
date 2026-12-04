@@ -120,3 +120,96 @@ test('validation', () => {
   assert.equal(at(1, 'warning').length, 2); // duplicate host + missing port
   assert.equal(at(2, 'error').length, 2); // bad host + no backend
 });
+
+test('findUnsupportedFields', async () => {
+  const { findUnsupportedFields } = await import('../src/gate-lite-config.js');
+  assert.deepEqual(findUnsupportedFields(null), []);
+  assert.deepEqual(findUnsupportedFields({ config: { lite: { enabled: true, routes: [{ host: 'a', backend: ['b'], proxyProtocol: false }] } } }), []);
+  const paths = findUnsupportedFields({
+    api: {},
+    config: { bind: 'x', lite: { enabled: 'yes', routes: [{ host: 1, backend: 'b', fallback: {} }] } },
+  }).map((u) => u.path);
+  assert.deepEqual(paths, ['api', 'config.bind', 'config.lite.enabled', 'config.lite.routes[0].fallback', 'config.lite.routes[0].host']);
+});
+
+test('diffModels', async () => {
+  const { diffModels } = await import('../src/gate-lite-config.js');
+  const a = createModel();
+  a.routes.push(
+    createRoute({ host: 'a.com', backend: 'x:1' }),
+    createRoute({ host: 'b.com', backend: 'y:1' }),
+    createRoute({ host: 'c.com', backend: 'z:1' }),
+  );
+  const b = createModel();
+  b.enabled = false;
+  b.routes.push(
+    createRoute({ host: 'b.com', backend: 'y:2', proxyProtocol: true }), // modified + moved
+    createRoute({ host: 'a.com', backend: 'x:1' }), // moved
+    createRoute({ host: 'd.com', backend: 'w:1' }), // in-place edit of c.com
+    createRoute({ host: 'e.com', backend: 'v:1' }), // added
+  );
+  const types = diffModels(a, b).map((c) => c.type);
+  assert.deepEqual(types, ['enabled', 'modified', 'modified', 'added', 'reordered']);
+  const mod = diffModels(a, b).find((c) => c.type === 'modified');
+  assert.deepEqual(mod.fields, ['backends', 'proxyProtocol']);
+  assert.deepEqual(diffModels(a, a), []);
+  const removed = createModel();
+  removed.routes.push(a.routes[0]);
+  assert.deepEqual(diffModels(a, removed).map((c) => c.type), ['removed', 'removed']);
+});
+
+test('diffLines', async () => {
+  const { diffLines } = await import('../src/gate-lite-config.js');
+  assert.deepEqual(diffLines('a\nb\nc\n', 'a\nc\nd\n'), [
+    { op: ' ', line: 'a' }, { op: '-', line: 'b' }, { op: ' ', line: 'c' }, { op: '+', line: 'd' },
+  ]);
+});
+
+test('modelFromInput', async () => {
+  const { modelFromInput } = await import('../src/gate-lite-config.js');
+  const m = modelFromInput({ routes: [{ host: 'a.com', backends: ['x:1', 'y:1'] }] });
+  assert.deepEqual(m, {
+    enabled: true,
+    acceptProxyProtocol: false,
+    trustedProxies: [],
+    routes: [{ hosts: ['a.com'], backends: ['x:1', 'y:1'], proxyProtocol: false, extra: {} }],
+  });
+  assert.deepEqual(modelFromInput({ acceptProxyProtocol: true, trustedProxies: '10.0.0.0/8', routes: [] }).trustedProxies, ['10.0.0.0/8']);
+  assert.throws(() => modelFromInput({ acceptProxyProtocol: 'yes', routes: [] }));
+  assert.throws(() => modelFromInput({ routes: [{ host: 'a', hosts: ['b'] }] }), (e) => e.details.length === 1);
+  assert.throws(() => modelFromInput({ routes: [], extra: 1 }));
+  assert.throws(() => modelFromInput([]));
+});
+
+test('incoming proxy protocol settings round-trip', async () => {
+  const { findUnsupportedFields, diffModels } = await import('../src/gate-lite-config.js');
+  const text = 'config:\n  proxyProtocol: true\n  proxyProtocolTrustedProxies: [10.0.0.0/8, 203.0.113.7]\n  lite:\n    enabled: true\n    routes: []\n';
+  const m = parseConfigYaml(text, YAML);
+  assert.equal(m.acceptProxyProtocol, true);
+  assert.deepEqual(m.trustedProxies, ['10.0.0.0/8', '203.0.113.7']);
+  assert.deepEqual(findUnsupportedFields(YAML.parse(text)), []);
+  assert.deepEqual(YAML.parse(renderConfigYaml(m, YAML)), YAML.parse(text));
+
+  const off = { ...m, acceptProxyProtocol: false, trustedProxies: [] };
+  const out = YAML.parse(renderConfigYaml(off, YAML, text));
+  assert.equal('proxyProtocol' in out.config, false);
+  assert.equal('proxyProtocolTrustedProxies' in out.config, false);
+  assert.deepEqual(diffModels(m, off).map((c) => c.type), ['acceptProxyProtocol', 'trustedProxies']);
+
+  assert.deepEqual(findUnsupportedFields({ config: { proxyProtocol: 'yes', proxyProtocolTrustedProxies: 'x' } }).map((u) => u.path),
+    ['config.proxyProtocol', 'config.proxyProtocolTrustedProxies']);
+  const bad = createModel();
+  bad.trustedProxies = ['10.0.0.0/8', 'nope', '10.0.0.0/40'];
+  assert.equal(validateModel(bad).filter((i) => i.field === 'trustedProxies').length, 2);
+});
+
+test('IP and CIDR helpers', async () => {
+  const { parseIp, ipInCidr } = await import('../src/gate-lite-config.js');
+  assert.equal(parseIp('::ffff:1.2.3.4').value, 0xffff01020304n);
+  assert.equal(parseIp('1::2::3'), null);
+  assert.equal(parseIp('256.0.0.1'), null);
+  assert.ok(ipInCidr('172.20.1.1', '172.16.0.0/12'));
+  assert.ok(!ipInCidr('172.32.0.1', '172.16.0.0/12'));
+  assert.ok(ipInCidr('fd12::1', 'fc00::/7'));
+  assert.ok(!ipInCidr('10.0.0.1', 'fc00::/7'));
+});

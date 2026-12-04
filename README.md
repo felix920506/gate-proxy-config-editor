@@ -2,62 +2,220 @@
 
 # Gate Lite Config Editor
 
-A static, single-page web editor for the **lite mode** of
-[Gate](https://gate.minekube.com/guide/lite), the Minecraft reverse proxy by Minekube.
+A web editor for the **lite mode** of [Gate](https://gate.minekube.com/guide/lite),
+the Minecraft reverse proxy by Minekube. It has two modes:
 
-- Map domains (wildcards like `*.example.com` work) to backend servers
-- Turn proxy protocol on or off for each route
-- Change the route order (Gate uses the first route that matches)
-- Checks your input as you type: bad domains, bad `host:port` values, duplicate hosts
-- Open or paste an existing `config.yml`. The editor replaces only `config.lite.enabled`
-  and `config.lite.routes`. All other settings and comments stay as they were, and so
-  do other route keys such as `cachePingTTL` and `fallback`.
-- Copy or download the result as `config.yml`. Your draft is saved in the browser.
+- **Static mode** (GitHub Pages): edit routes in the browser, then copy or download
+  `config.yml`. Live at <https://felix920506.github.io/gate-proxy-config-editor/>.
+- **Server mode**: run the small backend next to Gate. It writes Gate's config
+  file for you after you confirm the changes. You can connect to several Gate
+  proxies at once and edit a chain of them together (see
+  [Chained proxies](#chained-proxies)).
+
+What the editor handles:
+
+- Mapping domains to backends (wildcards like `*.example.com` work)
+- Turning proxy protocol on or off for each route, and choosing whether Gate
+  accepts proxy protocol from upstream proxies (and which ones it trusts)
+- Route order (Gate uses the first route that matches)
+- Checking input as you type: bad domains, bad `host:port`, duplicate hosts
+
+## Server mode
+
+```sh
+npm install --omit=dev
+GATE_EDITOR_PASSWORD='change-me' node server/main.js --config /path/to/gate/config.yml \
+  --name edge --address 203.0.113.10:25565
+# open http://127.0.0.1:8080 and sign in as "admin"
+```
+
+Run the server as a user that can write the config file and its directory.
+The server only writes the file; it doesn't signal Gate. Check whether your Gate
+version reloads its config when the file changes. If it doesn't, restart Gate
+after applying.
+
+### How applying works
+
+- **The editor is the source of truth.** On apply, the server builds the whole
+  file from the routes shown in the editor and overwrites it. Comments and
+  formatting in the old file are not kept. The confirmation screen shows this.
+- **Unsupported files are refused.** The editor supports only these fields:
+  `config.proxyProtocol`, `config.proxyProtocolTrustedProxies`, `config.lite.enabled`,
+  and `config.lite.routes[].host` / `backend` / `proxyProtocol`.
+  If the file has anything else (`config.bind`, `cachePingTTL`, `fallback`, other
+  top-level keys, YAML errors), apply is disabled. The UI lists the offending
+  paths. Edit the file by hand to remove them, then click **Reload**.
+- **You confirm before anything is written.** **Review & apply** shows a summary
+  of every change (routes added, removed, changed or reordered, and lite mode
+  turned on or off), any warnings, and a full diff of the file. The file is only
+  written after you click **Overwrite config file**.
+- **Changes made elsewhere are caught.** Each read returns a `revision`, and the
+  server refuses a write that is based on an old revision (HTTP 409).
+- **The old file is kept.** The previous file is copied to `<config>.bak`, and the
+  new one is swapped in atomically (temp file, then rename). Symlinks are
+  followed. On a single-file Docker bind mount, where rename isn't possible, the
+  file is rewritten in place instead.
+
+### Options
+
+| Flag | Env | Default |
+|---|---|---|
+| `-c, --config <path>` | `GATE_EDITOR_CONFIG` | `./config.yml` |
+| `-n, --name <name>` | `GATE_EDITOR_NAME` | machine hostname |
+| `-a, --address <host:port>` (repeatable) | `GATE_EDITOR_ADDRESSES` (comma-separated) | none |
+| `-l, --listen <host:port>` | `GATE_EDITOR_LISTEN` | `127.0.0.1:8080` |
+| `--cors-origin <url>` (repeatable) | `GATE_EDITOR_CORS_ORIGINS` (comma-separated) | none |
+| `--tls-cert <path>` / `--tls-key <path>` | `GATE_EDITOR_TLS_CERT` / `GATE_EDITOR_TLS_KEY` | plain HTTP |
+| `--no-ui` | | serve the UI too |
+| `--no-backup` | | write `<config>.bak` |
+| | `GATE_EDITOR_USER` | `admin` |
+| | `GATE_EDITOR_PASSWORD` | **required** |
+
+Authentication is HTTP Basic. After 10 failed attempts from one address in
+5 minutes, that address is blocked until the window passes. Basic auth sends the
+password with every request, so if the server is reachable beyond localhost, use
+`--tls-cert`/`--tls-key` or put it behind an HTTPS reverse proxy.
+
+To use the GitHub Pages UI with your server, start the server with
+`--cors-origin https://felix920506.github.io`. Then click **Connect to server…**.
+The server must use HTTPS, because browsers block calls from an HTTPS page to a
+plain-HTTP server.
+
+### API
+
+All endpoints use JSON. Every endpoint except `/api/health` needs Basic auth.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/health` | Liveness and discovery: `{ ok, service, apiVersion }` |
+| `GET` | `/api/config` | Current file: `{ proxy: { name, addresses }, path, exists, revision, text, supported, unsupported[], model, issues[] }`, plus an `ETag` header |
+| `POST` | `/api/config/preview` | Dry run. Body `{ model, revision? }`. Returns `{ changes[], diff[], text, issues[], unsupported[], blockers[], stale, canApply }` |
+| `PUT` | `/api/config` | Overwrite the file. Body `{ model, revision }`, or send the revision as an `If-Match` header. Returns `{ revision, previousRevision, changes[], text }` |
+
+A model looks like this:
+`{ "enabled": true, "acceptProxyProtocol": false, "trustedProxies": ["10.0.0.0/8"], "routes": [{ "host": "a.com" | ["a.com"], "backend": "10.0.0.2:25565" | [...], "proxyProtocol": false }] }`.
+Only `routes` is required. `acceptProxyProtocol` maps to `config.proxyProtocol`.
+`trustedProxies` maps to `config.proxyProtocolTrustedProxies`; an empty list
+means Gate's default.
+`hosts`/`backends` are accepted as alternative names. Unknown fields are rejected.
+
+When the file doesn't exist yet, its revision is `"absent"`; a `PUT` with that
+revision creates the file.
+
+Errors look like `{ "error": { "code", "message", "details"? } }`:
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | Malformed body or model |
+| 401 | `unauthorized` | Missing or wrong credentials |
+| 409 | `revision_mismatch` | The file changed on disk since you read it |
+| 422 | `invalid_model` | The new config fails validation |
+| 422 | `unsupported_config` | The file on disk has unsupported fields |
+| 428 | `revision_required` | No revision was sent |
+| 429 | `too_many_attempts` | Too many failed logins |
+
+Example:
+
+```sh
+REV=$(curl -s -u admin:change-me localhost:8080/api/config | jq -r .revision)
+curl -s -u admin:change-me -X PUT localhost:8080/api/config \
+  -H 'Content-Type: application/json' \
+  -d "{\"revision\":\"$REV\",\"model\":{\"routes\":[{\"host\":\"play.example.com\",\"backend\":\"10.0.0.2:25565\",\"proxyProtocol\":true}]}}"
+```
+
+## Chained proxies
+
+You can put Gate proxies in a chain, for example an edge Gate that sends
+`play.example.com` to a regional Gate, which sends it on to the game server.
+To manage the chain, run a `gate-lite-editor` server next to each Gate. Then
+open the editor and use **+ Add proxy…** to connect to each one. Each proxy
+gets its own tab.
+
+Start each server with `--address`. Give it the host:port that the other proxies
+use as a backend to reach this Gate:
+
+```sh
+# on the regional Gate
+GATE_EDITOR_PASSWORD=… node server/main.js -c config.yml --name eu --address 10.0.0.5:25565
+```
+
+If a route on one proxy has a backend that matches another proxy's address, the
+editor treats that as a link. A link means the route continues into the other
+proxy, which matches the same host name again. (Lite mode forwards the player's
+original virtual host.)
+
+**Chain overview.** This panel shows the path traffic takes from each entry
+proxy. It also lists problems with the chain:
+
+| Problem | Level |
+|---|---|
+| A route sends proxy protocol, but the next Gate doesn't accept it | error |
+| The next Gate has no route for a forwarded host | error (warning if a wildcard is only partly covered) |
+| Lite mode is turned off on the next Gate | error |
+| A routing loop, or a route that points back at its own proxy | error |
+| The next Gate accepts proxy protocol, but the route doesn't send it | warning |
+| The upstream's advertised IP isn't in the next Gate's trusted proxies (Gate's default trusts only private networks) | warning |
+| Two proxies advertise the same address | warning |
+
+Routes involved in a problem are flagged in the editor. Clicking a problem
+jumps to the route where it occurs.
+
+**Applying.** **Review & apply** covers every proxy you've edited, all on one
+screen, including the chain checks. An error in the chain blocks the apply. The
+files are then written one at a time, downstream proxies first, so new routes
+exist before traffic is sent to them.
+
+Each write still checks its own file revision. If one write fails, the files
+already written stay written, and the dialog lists which ones were written,
+which failed, and which weren't attempted.
+
+The files are not changed at exactly the same moment. When you switch proxy
+protocol on a link, connections can fail for a moment between the two writes.
+
+**Notes:**
+
+- **Matching:** linking compares addresses as written (`host:port`, with a
+  default port of 25565), so a backend `gate-eu.internal:25565` only links to
+  a proxy that advertises that exact address. Add every form you use with
+  repeated `--address` flags.
+- **Trust check:** this uses the upstream proxy's *advertised* address. If it
+  connects out from a different IP, treat that warning as a hint.
+- **Separate servers:** to use the editor served by one backend with the
+  others, start the others with `--cors-origin <that backend's URL>`.
+
+## Static mode
+
+Open the Pages site, or serve the folder yourself (`python3 -m http.server`).
+There, opening or pasting an existing `config.yml` only replaces the `lite`
+section; every other setting is kept.
 
 ## Project layout
 
 ```
 index.html               page markup
 src/gate-lite-config.js  core logic (no DOM, no hard dependencies)
-src/app.js               browser UI that connects the core to the DOM
+src/gate-lite-chain.js   chained-proxy analysis (links, checks, traffic tree, apply order)
+src/app.js               browser UI (static and server mode)
 src/style.css            styles (light and dark)
-test/                    node:test tests for the core
+server/main.js           CLI entry point
+server/handler.js        HTTP API, auth, CORS, static file serving
+server/config-store.js   file revisions, write lock, atomic write and backup
+test/                    node:test tests for the core and the server
 ```
 
-### Core module
+`src/gate-lite-config.js` is a plain ES module and is shared by the browser UI and
+the server. Pass it the [`yaml`](https://eemeli.org/yaml/) package for YAML input
+and output. It provides:
 
-`src/gate-lite-config.js` is a plain ES module. Any other front end (a CLI, a VS Code
-extension, Electron, a bot) can reuse it. To work with YAML, pass in the
-[`yaml`](https://eemeli.org/yaml/) package:
+- converting between config files and the model: `parseConfigYaml` / `renderConfigYaml`
+- validation: `validateModel`
+- strict checks: `findUnsupportedFields`, `modelFromInput`
+- change summaries: `diffModels`, `diffLines`
 
-```js
-import * as YAML from 'yaml';
-import { parseConfigYaml, renderConfigYaml, validateModel, createRoute } from './src/gate-lite-config.js';
-
-const text = fs.readFileSync('config.yml', 'utf8');
-const model = parseConfigYaml(text, YAML);          // { enabled, routes: [{ hosts, backends, proxyProtocol, extra }] }
-model.routes.push(createRoute({ host: 'new.example.com', backend: '10.0.0.5:25565', proxyProtocol: true }));
-console.log(validateModel(model));                  // [{ level, routeIndex, field, message }]
-fs.writeFileSync('config.yml', renderConfigYaml(model, YAML, text));
-```
-
-If you don't want YAML, use the plain-object functions instead: `modelFromConfig` and
-`applyModelToConfig`.
-
-## Run locally
-
-ES modules don't load from `file://`, so serve the folder with any static server:
-
-```sh
-python3 -m http.server 8000   # then open http://localhost:8000
-```
-
-The browser loads `yaml` from jsDelivr, pinned to version 2.6.1.
-
-## Deploy to GitHub Pages
-
-Push to GitHub. Then go to **Settings → Pages**, choose **Deploy from a branch**, and pick
-`main` with the `/ (root)` folder. There's no build step.
+`src/gate-lite-chain.js` analyses several proxies together. Pass
+`analyzeChain([{ id, name, addresses, model }])` and it returns
+`{ links, issues, tree, proxyForBackend }`. `downstreamFirst(ids, links)` gives
+a safe order to apply changes in.
 
 ## Tests
 
