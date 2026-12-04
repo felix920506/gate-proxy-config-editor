@@ -19,7 +19,8 @@ Options:
   -c, --config <path>       Gate config file to manage   (env GATE_EDITOR_CONFIG, default ./config.yml)
   -l, --listen <addr>       host:port to listen on        (env GATE_EDITOR_LISTEN, default 127.0.0.1:8080)
   -n, --name <name>         Display name for this Gate in the editor (env GATE_EDITOR_NAME, default hostname)
-  -a, --address <host:port> Address other proxies use to reach this Gate, e.g. 10.0.0.5:25565.
+  -a, --address <host[:port]> Address other proxies use to reach this Gate, e.g. 10.0.0.5.
+                            Without a port, the editor uses Gate's listen port (config.bind).
                             Lets the editor detect chained proxies. (repeatable; env
                             GATE_EDITOR_ADDRESSES, comma separated)
       --cors-origin <url>   Allow a browser origin to call the API, e.g. https://you.github.io
@@ -42,7 +43,7 @@ function fail(message) {
 
 function parseListen(value) {
   const m = /^(?:\[?([^\]]*?)\]?:)?(\d+)$/.exec(value.trim());
-  if (!m) fail(`invalid --listen "${value}" (expected host:port)`);
+  if (!m) fail(`invalid --listen "${value}" (expected host or host:port)`);
   return { host: m[1] || '0.0.0.0', port: Number(m[2]) };
 }
 
@@ -78,7 +79,7 @@ const proxy = {
     .filter(Boolean),
 };
 const badAddress = proxy.addresses.find((a) => parseBackend(a).error);
-if (badAddress) fail(`invalid --address "${badAddress}" (expected host:port)`);
+if (badAddress) fail(`invalid --address "${badAddress}" (expected host or host:port)`);
 const tlsCert = args['tls-cert'] ?? env.GATE_EDITOR_TLS_CERT;
 const tlsKey = args['tls-key'] ?? env.GATE_EDITOR_TLS_KEY;
 const credentials = { username: env.GATE_EDITOR_USER || 'admin', password: env.GATE_EDITOR_PASSWORD || '' };

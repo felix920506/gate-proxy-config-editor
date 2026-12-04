@@ -19,6 +19,9 @@ import {
   diffModels,
   describeRoute,
   modelToInput,
+  listenPortFromConfig,
+  parseBackend,
+  DEFAULT_MINECRAFT_PORT,
 } from './gate-lite-config.js';
 import {
   analyzeChain,
@@ -28,6 +31,7 @@ import {
   pruneLinks,
   targetKey,
   normalizeAddress,
+  proxyAddresses,
 } from './gate-lite-chain.js';
 
 const WORKSPACE_KEY = 'gate-lite-editor:workspace:v2';
@@ -58,7 +62,8 @@ const els = {
   baseNote: $('#base-note'),
   fileInput: $('#file-input'),
   workspaceInput: $('#workspace-input'),
-  pasteDialog: $('#paste-dialog'),
+  importDialog: $('#import-dialog'),
+  importTarget: $('#import-target'),
   pasteText: $('#paste-text'),
   pasteError: $('#paste-error'),
   tabs: $('#proxy-tabs'),
@@ -192,6 +197,7 @@ function reviveProxy(raw) {
       revision: typeof s.revision === 'string' ? s.revision : null,
       unsupported: Array.isArray(s.unsupported) ? s.unsupported : [],
       serverModel: s.serverModel && typeof s.serverModel === 'object' ? cloneModel(s.serverModel) : null,
+      text: str(s.text),
       auth: null,
       status: 'signed-out',
       error: '',
@@ -436,6 +442,22 @@ function renderBaseNote() {
   }
 }
 
+/** Under the address field: what the address resolves to, and where the port comes from. */
+function renderAddressHint(p, badAddress) {
+  const { port, fromBind } = listenInfo(p);
+  const source = fromBind ? `${port}, from config.bind` : `${port}, Gate's default`;
+  const hint = $('#address-hint');
+  if (badAddress) {
+    hint.textContent = 'Use host or host:port, e.g. 10.0.0.5 or 10.0.0.5:25565.';
+  } else if (!p.addresses.length) {
+    hint.textContent = `Without a port, the listen port is used (${source}). `
+      + 'Add :port if NAT, a firewall or port forwarding changes it.';
+  } else {
+    const defaulted = p.addresses.some((a) => !parseBackend(a.trim()).portSpecified);
+    hint.textContent = `Reached at ${reachAt(p).join(', ')}${defaulted ? ` (listen port ${source})` : ''}.`;
+  }
+}
+
 /** Update everything derived from the models without touching inputs (keeps focus). */
 function renderDerived() {
   const p = active();
@@ -445,6 +467,7 @@ function renderDerived() {
   const badAddress = p.addresses.some((a) => !normalizeAddress(a));
   els.proxyAddresses.classList.toggle('invalid', badAddress);
   els.proxyAddresses.setAttribute('aria-invalid', badAddress);
+  renderAddressHint(p, badAddress);
 
   try {
     renderedYaml = renderConfigYaml(model, YAML, p.baseText);
@@ -528,7 +551,7 @@ function renderRouteLinks(li, route, routeIndex) {
     const select = el('select', null,
       option('', 'Game server (end of chain)', { selected: !target }),
       ...others.map((o) => {
-        const matches = o.addresses.some((a) => normalizeAddress(a) && normalizeAddress(a) === normalizeAddress(backend));
+        const matches = reachAt(o).includes(normalizeAddress(backend));
         return option(o.id, `Proxy: ${proxyName(o)}${matches ? ' (its address)' : ''}`, { selected: target?.id === o.id });
       }));
     select.dataset.linkBackend = j;
@@ -540,9 +563,11 @@ function renderRouteLinks(li, route, routeIndex) {
 
   const add = el('select', 'add-link',
     option('', '+ Send to another proxy…', { selected: true }),
-    ...others.map((o) => option(o.id, o.addresses.length
-      ? `${proxyName(o)} (${o.addresses[0]})`
-      : `${proxyName(o)} — set its address first`, { disabled: !o.addresses.length })));
+    ...others.map((o) => {
+      const [address] = reachAt(o);
+      return option(o.id, address ? `${proxyName(o)} (${address})` : `${proxyName(o)} — set its address first`,
+        { disabled: !address });
+    }));
   add.dataset.addLink = '';
   add.setAttribute('aria-label', `Add a backend that leads to another proxy (route ${routeIndex + 1})`);
 
@@ -557,8 +582,36 @@ function commit(structural = false) {
   else renderDerived();
 }
 
+/** { port, fromBind } for config text: the config.bind port, or Gate's default. */
+const listenCache = new Map();
+function listenInfoFromText(text) {
+  if (!text) return { port: DEFAULT_MINECRAFT_PORT, fromBind: false };
+  if (!listenCache.has(text)) {
+    let info = { port: DEFAULT_MINECRAFT_PORT, fromBind: false };
+    try {
+      const obj = YAML.parse(text);
+      if (obj?.config?.bind != null) info = { port: listenPortFromConfig(obj), fromBind: true };
+    } catch {
+      /* unreadable config: Gate's default */
+    }
+    if (listenCache.size > 50) listenCache.clear();
+    listenCache.set(text, info);
+  }
+  return listenCache.get(text);
+}
+
+/** Port this proxy's Gate listens on (config.bind of its file, default 25565). */
+function listenInfo(p) {
+  return listenInfoFromText(isServer(p) ? p.server.text : p.baseText);
+}
+
+/** Full host:port values other proxies reach this one at. */
+const reachAt = (p) => proxyAddresses({ addresses: p.addresses, listenPort: listenInfo(p).port });
+
 function chainInput() {
-  return proxies.map((p) => ({ id: p.id, name: proxyName(p), addresses: p.addresses, model: p.model }));
+  return proxies.map((p) => ({
+    id: p.id, name: proxyName(p), addresses: p.addresses, listenPort: listenInfo(p).port, model: p.model,
+  }));
 }
 
 function isDirty(p) {
@@ -587,7 +640,7 @@ function renderTabs() {
     main.setAttribute('aria-current', p.id === activeId ? 'page' : 'false');
     main.title = [
       s ? `${s.baseUrl}${s.path ? `\n${s.path}` : ''}` : 'Local config (in this browser)',
-      p.addresses.length ? `Reachable at ${p.addresses.join(', ')}` : null,
+      reachAt(p).length ? `Reached at ${reachAt(p).join(', ')}` : null,
     ].filter(Boolean).join('\n');
     const close = el('button', 'tab-close', '×');
     close.type = 'button';
@@ -775,6 +828,7 @@ function applySnapshot(p, snap, { replaceModel }) {
     revision: snap.revision,
     unsupported: snap.unsupported || [],
     serverModel: snap.model ? cloneModel(snap.model) : null,
+    text: typeof snap.text === 'string' ? snap.text : '',
   });
   if (replaceModel) p.model = carryLinks(p.model, cloneModel(p.server.serverModel ?? createModel()));
 }
@@ -1200,39 +1254,75 @@ els.workspaceInput.addEventListener('change', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Import into a local proxy
+// Import a config.yml, as a new local proxy or into the selected local proxy
 // ---------------------------------------------------------------------------
 
-function importText(text, name) {
-  const p = active();
-  const model = parseConfigYaml(text, YAML); // throws on invalid input
-  Object.assign(p, { model: carryLinks(p.model, model), baseText: text, baseName: name });
-  commit(true);
+/** Proxy name for an imported file: its base name, unless that says nothing. */
+function nameFromFile(fileName) {
+  const base = String(fileName || '').replace(/\.(ya?ml|json)$/i, '').trim();
+  return base && !/^(config|pasted config)$/i.test(base) ? base : nextProxyName();
 }
+
+/**
+ * Open the import dialog. `intoActive` preselects "replace the selected
+ * proxy" (only offered for local proxies; server files are edited in place).
+ */
+function openImportDialog({ intoActive = false } = {}) {
+  const p = active();
+  const canReplace = !isServer(p);
+  const emptyActive = canReplace && (p.pristine || !p.model.routes.length);
+  els.importTarget.replaceChildren(
+    option('new', 'A new proxy'),
+    ...(canReplace ? [option('active', `${proxyName(p)} (replaces its routes)`)] : []),
+  );
+  els.importTarget.value = canReplace && (intoActive || emptyActive) ? 'active' : 'new';
+  els.pasteError.hidden = true;
+  els.pasteText.value = '';
+  els.importDialog.showModal();
+}
+
+function importText(text, fileName) {
+  const model = parseConfigYaml(text, YAML); // throws on invalid input
+  if (els.importTarget.value === 'active' && !isServer(active())) {
+    const p = active();
+    Object.assign(p, { model: carryLinks(p.model, model), baseText: text, baseName: fileName });
+    commit(true);
+    return p;
+  }
+  const p = localProxy({ name: nameFromFile(fileName), model, baseText: text, baseName: fileName });
+  // Replace the untouched example proxy a first-time visitor starts with.
+  if (proxies.length === 1 && proxies[0].pristine) proxies = [];
+  addProxy(p);
+  return p;
+}
+
+$('#btn-import').addEventListener('click', () => openImportDialog());
+$('#btn-import-here').addEventListener('click', () => openImportDialog({ intoActive: true }));
 
 els.fileInput.addEventListener('change', async () => {
   const file = els.fileInput.files[0];
   els.fileInput.value = '';
   if (!file) return;
   try {
-    importText(await file.text(), file.name);
-    toast(`Loaded ${file.name} into ${proxyName(active())}`);
+    const p = importText(await file.text(), file.name);
+    els.importDialog.close();
+    toast(`Loaded ${file.name} into ${proxyName(p)}`);
   } catch (err) {
-    toast(`Could not load ${file.name}: ${err.message}`, true);
+    els.pasteError.textContent = `Could not load ${file.name}: ${err.message}`;
+    els.pasteError.hidden = false;
   }
 });
 
-$('#btn-paste').addEventListener('click', () => {
-  els.pasteError.hidden = true;
-  els.pasteText.value = '';
-  els.pasteDialog.showModal();
-});
-
 $('#paste-load').addEventListener('click', () => {
+  if (!els.pasteText.value.trim()) {
+    els.pasteError.textContent = 'Paste a config first, or choose a file.';
+    els.pasteError.hidden = false;
+    return;
+  }
   try {
-    importText(els.pasteText.value, 'pasted config');
-    els.pasteDialog.close();
-    toast('Config loaded');
+    const p = importText(els.pasteText.value, 'pasted config');
+    els.importDialog.close();
+    toast(`Config loaded into ${proxyName(p)}`);
   } catch (err) {
     els.pasteError.textContent = err.message;
     els.pasteError.hidden = false;
@@ -1319,7 +1409,7 @@ els.routes.addEventListener('change', (e) => {
     commit();
   } else if (e.target.dataset.addLink != null && e.target.value) {
     const target = byId(e.target.value);
-    const address = target?.addresses[0];
+    const [address] = target ? reachAt(target) : [];
     if (!address) return;
     if (!route.backends.some((b) => targetKey(b) === targetKey(address))) route.backends.push(address);
     const existing = route.backends.find((b) => targetKey(b) === targetKey(address));

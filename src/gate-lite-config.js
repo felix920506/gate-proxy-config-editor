@@ -502,6 +502,17 @@ export function parseBackend(addr) {
 /**
  * Parse an IPv4/IPv6 address into { version: 4 | 6, value: BigInt }, or null.
  */
+/**
+ * Port Gate listens on according to `config.bind` (e.g. "0.0.0.0:25577"),
+ * or Gate's default 25565 when it is not set or not understood.
+ */
+export function listenPortFromConfig(configObj) {
+  const bind = configObj?.config?.bind;
+  const m = typeof bind === 'string' ? /:(\d+)$/.exec(bind.trim()) : null;
+  const port = m ? Number(m[1]) : NaN;
+  return port >= 1 && port <= 65535 ? port : DEFAULT_MINECRAFT_PORT;
+}
+
 export function parseIp(text) {
   const s = String(text).trim().replace(/^\[|\]$/g, '');
   const v4 = IPV4.exec(s);

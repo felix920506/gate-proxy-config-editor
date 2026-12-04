@@ -134,6 +134,31 @@ test('loops, self links, disabled downstream, links to missing proxies', () => {
   assert.deepEqual(analyzeChain([up]).links, []);
 });
 
+test('proxy addresses without a port use the listen port', async () => {
+  const { listenPortFromConfig } = await import('../src/gate-lite-config.js');
+  assert.equal(listenPortFromConfig({ config: { bind: '0.0.0.0:35565' } }), 35565);
+  assert.equal(listenPortFromConfig({ config: { bind: '[::]:25577' } }), 25577);
+  assert.equal(listenPortFromConfig({ config: { bind: 'nonsense' } }), 25565);
+  assert.equal(listenPortFromConfig({ config: {} }), 25565);
+  assert.equal(normalizeAddress('100.80.183.86', 35565), '100.80.183.86:35565');
+  assert.equal(normalizeAddress('100.80.183.86:4000', 35565), '100.80.183.86:4000', 'explicit port wins (NAT)');
+
+  // The case from the screenshot: address without a port, Gate bound to 35565.
+  const p1 = { ...proxy('p1', ['100.80.183.86'], [{ host: 'a.example.com', backend: 'x:1' }]), listenPort: 35565 };
+  const p2 = proxy('p2', [], [{ host: '*', backend: '100.80.183.86:35565', to: { '100.80.183.86:35565': 'p1' } }]);
+  const r = analyzeChain([p2, p1]);
+  assert.ok(!codes(r).includes('address_mismatch'), JSON.stringify(r.issues));
+  assert.equal(r.proxyForAddress('100.80.183.86:35565'), 'p1');
+  // Port forwarding: listed with an explicit public port, the bind port is ignored.
+  const fwd = { ...p1, addresses: ['100.80.183.86:4000'] };
+  assert.ok(codes(analyzeChain([p2, fwd])).includes('address_mismatch'));
+
+  // A "*" route only partly covered downstream: the tree shows where those hosts land.
+  assert.deepEqual(codes(r), ['host_partially_routed']);
+  const hop = r.tree[0].routes[0].backends[0];
+  assert.deepEqual(hop.children.map((c) => c.routeIndex), [0]);
+});
+
 test('downstreamFirst orders targets before their upstreams', () => {
   const links = [
     { from: 'edge', to: 'eu' }, { from: 'eu', to: 'db' }, { from: 'edge', to: 'us' },

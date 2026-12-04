@@ -4,9 +4,11 @@
  * no DOM, no dependencies beyond gate-lite-config.js.
  *
  * A proxy is described as:
- *   { id: string, name: string, addresses: string[], model }
+ *   { id: string, name: string, addresses: string[], listenPort?: number, model }
  * where `model` is a gate-lite-config model and `addresses` (optional) are
- * the host:port values other proxies use to reach this Gate.
+ * the addresses other proxies use to reach this Gate. An address without a
+ * port means the proxy's `listenPort` (its config.bind port, default 25565);
+ * an explicit port wins, for NAT, port forwarding and the like.
  *
  * Links are explicit: the user says which backend of a route leads into
  * which proxy. They are stored on the route as editor-only metadata,
@@ -19,14 +21,26 @@
  * really is that proxy's address, checking the upstream against the
  * downstream's trusted proxies, and suggesting links the user may have missed.
  */
-import { DEFAULT_TRUSTED_PROXIES, ipInCidr, parseBackend, parseIp } from './gate-lite-config.js';
+import {
+  DEFAULT_MINECRAFT_PORT, DEFAULT_TRUSTED_PROXIES, ipInCidr, parseBackend, parseIp,
+} from './gate-lite-config.js';
 
-/** Canonical "host:port" form for comparing addresses, or null if invalid. */
-export function normalizeAddress(addr) {
+/**
+ * Canonical "host:port" form for comparing addresses, or null if invalid.
+ * `defaultPort` applies when the address has no port.
+ */
+export function normalizeAddress(addr, defaultPort = DEFAULT_MINECRAFT_PORT) {
   const parsed = parseBackend(String(addr ?? '').trim());
   if (parsed.error) return null;
   const host = parsed.host.toLowerCase().replace(/\.$/, '');
-  return host.includes(':') ? `[${host}]:${parsed.port}` : `${host}:${parsed.port}`;
+  const port = parsed.portSpecified ? parsed.port : defaultPort;
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+/** A proxy's addresses as full host:port values (port defaults to its listen port). */
+export function proxyAddresses(proxy) {
+  const port = proxy.listenPort ?? DEFAULT_MINECRAFT_PORT;
+  return [...new Set((proxy.addresses || []).map((a) => normalizeAddress(a, port)).filter(Boolean))];
 }
 
 /** Key under which a backend's link is stored in `route.targets`. */
@@ -114,10 +128,7 @@ export function analyzeChain(proxies) {
   // Listed address -> proxy (for suggestions and consistency checks only).
   const addressIndex = new Map();
   for (const p of proxies) {
-    for (const addr of p.addresses || []) {
-      const key = normalizeAddress(addr);
-      if (key && !addressIndex.has(key)) addressIndex.set(key, p.id);
-    }
+    for (const key of proxyAddresses(p)) if (!addressIndex.has(key)) addressIndex.set(key, p.id);
   }
   const proxyForAddress = (backend) => addressIndex.get(normalizeAddress(backend)) ?? null;
   const targetOf = (route, backend) => {
@@ -156,11 +167,11 @@ export function analyzeChain(proxies) {
       issue('error', 'self_loop', ...at, `Backend ${link.backend} is linked to this proxy itself.`);
       continue;
     }
-    const known = (to.addresses || []).map(normalizeAddress).filter(Boolean);
+    const known = proxyAddresses(to);
     if (known.length && !known.includes(normalizeAddress(link.backend))) {
       issue('warning', 'address_mismatch', ...at,
-        `Backend ${link.backend} is linked to ${to.name}, but ${to.name}'s address is listed as `
-        + `${to.addresses.join(', ')}. Check the backend or ${to.name}'s address.`);
+        `Backend ${link.backend} is linked to ${to.name}, but ${to.name} is reached at `
+        + `${known.join(', ')}. Check the backend or ${to.name}'s address.`);
     }
     if (!to.model.enabled) {
       issue('error', 'downstream_disabled', ...at,
@@ -244,9 +255,16 @@ export function analyzeChain(proxies) {
         if (!next) return { backend };
         if (path.includes(next)) return { backend, proxyId: next, cycle: true };
         const target = byId.get(next);
-        const indexes = [...new Set(route.hosts
-          .map((h) => firstMatchingRoute(target.model, h))
-          .filter((i) => i !== -1))];
+        // Where each forwarded host lands. A wildcard host that no single
+        // route covers lands on every route matching part of it.
+        const indexes = [...new Set(route.hosts.flatMap((h) => {
+          const i = firstMatchingRoute(target.model, h);
+          if (i !== -1) return [i];
+          if (!isWildcard(h)) return [];
+          return target.model.routes
+            .map((r, k) => (r.hosts.some((p) => hostMatches(h, p)) ? k : -1))
+            .filter((k) => k !== -1);
+        }))];
         return { backend, proxyId: next, children: indexes.map((i) => build(next, i, [...path, next])) };
       }),
     };

@@ -20,6 +20,7 @@
     </div>
     <div class="actions">
       <button type="button" id="btn-add-local">+ New proxy</button>
+      <button type="button" id="btn-import" title="Load an existing Gate config.yml, as a new proxy or into the selected one">Import config…</button>
       <button type="button" id="btn-connect" title="Add a proxy whose config file is managed by a gate-lite-editor server">Connect to server…</button>
       <button type="button" id="btn-export-workspace" class="ghost" title="Save all proxies and their links as a JSON file">Save workspace</button>
       <label class="button ghost" for="workspace-input" title="Replace the workspace with a saved one">Load workspace…</label>
@@ -58,14 +59,13 @@
           </label>
           <label class="field" title="Used to fill in backends when another proxy sends traffic here, and to check proxy protocol trust">
             <span>Address other proxies use to reach it (optional)</span>
-            <input type="text" id="proxy-addresses" autocomplete="off" spellcheck="false" placeholder="10.0.0.5:25565">
+            <input type="text" id="proxy-addresses" autocomplete="off" spellcheck="false" placeholder="10.0.0.5" aria-describedby="address-hint">
+            <small id="address-hint" class="field-hint"></small>
           </label>
         </div>
         <div id="local-source" class="source">
           <span class="muted">Stored in this browser.</span>
-          <label class="button ghost small" for="file-input">Open config.yml…</label>
-          <input type="file" id="file-input" accept=".yml,.yaml,.json,text/yaml,application/json" hidden>
-          <button type="button" id="btn-paste" class="ghost small">Paste YAML…</button>
+          <button type="button" id="btn-import-here" class="ghost small">Import config…</button>
           <button type="button" id="btn-new" class="ghost small">Clear routes</button>
         </div>
         <div id="server-source" class="source" hidden>
@@ -106,15 +106,24 @@
     </section>
   </main>
 
-  <dialog id="paste-dialog">
+  <dialog id="import-dialog" aria-labelledby="import-title">
     <form method="dialog">
-      <h2>Paste existing config</h2>
-      <p class="hint">Paste your Gate <code>config.yml</code>. Routes are loaded into the editor; all other settings are kept unchanged in the output.</p>
-      <textarea id="paste-text" rows="16" spellcheck="false" placeholder="config:&#10;  lite:&#10;    enabled: true&#10;    routes: …"></textarea>
+      <h2 id="import-title">Import config</h2>
+      <p class="hint">Load an existing Gate <code>config.yml</code>. Its routes are loaded into the editor, and all other settings in the file are kept unchanged in the output.</p>
+      <label class="field">
+        <span>Import into</span>
+        <select id="import-target"></select>
+      </label>
+      <div class="import-file">
+        <label class="button" for="file-input">Choose file…</label>
+        <input type="file" id="file-input" accept=".yml,.yaml,.json,text/yaml,application/json" hidden>
+        <span class="muted">or paste it below</span>
+      </div>
+      <textarea id="paste-text" rows="14" spellcheck="false" aria-label="Config to import" placeholder="config:&#10;  lite:&#10;    enabled: true&#10;    routes: …"></textarea>
       <p id="paste-error" class="error-text" hidden></p>
       <div class="actions end">
         <button value="cancel" formnovalidate>Cancel</button>
-        <button type="button" id="paste-load" class="primary">Load</button>
+        <button type="button" id="paste-load" class="primary">Import pasted text</button>
       </div>
     </form>
   </dialog>

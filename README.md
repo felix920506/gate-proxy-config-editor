@@ -69,7 +69,7 @@ after applying.
 |---|---|---|
 | `-c, --config <path>` | `GATE_EDITOR_CONFIG` | `./config.yml` |
 | `-n, --name <name>` | `GATE_EDITOR_NAME` | machine hostname |
-| `-a, --address <host:port>` (repeatable) | `GATE_EDITOR_ADDRESSES` (comma-separated) | none |
+| `-a, --address <host[:port]>` (repeatable) | `GATE_EDITOR_ADDRESSES` (comma-separated) | none |
 | `-l, --listen <host:port>` | `GATE_EDITOR_LISTEN` | `127.0.0.1:8080` |
 | `--cors-origin <url>` (repeatable) | `GATE_EDITOR_CORS_ORIGINS` (comma-separated) | none |
 | `--tls-cert <path>` / `--tls-key <path>` | `GATE_EDITOR_TLS_CERT` / `GATE_EDITOR_TLS_KEY` | plain HTTP |
@@ -140,7 +140,10 @@ routes the same hostname again.
 1. Add a tab for each Gate with **+ New proxy** (or **Connect to server…** for a
    Gate managed by a backend). Give each a name.
 2. Optionally fill in **Address other proxies use to reach it**, e.g.
-   `10.0.0.5:25565`. A server proxy takes this from `--address`.
+   `10.0.0.5`. Without a port, the proxy's listen port is used: the port of
+   `config.bind` in its imported file, or Gate's default 25565. Give a port
+   explicitly (`203.0.113.10:4000`) when NAT, a firewall or port forwarding
+   changes it. A server proxy takes this from `--address`.
 3. On the upstream proxy, say where each backend leads. Under every route, each
    backend has a selector: **Game server (end of chain)** or **Proxy: eu**.
    **+ Send to another proxy…** adds a proxy's address as a new backend and
@@ -196,8 +199,10 @@ Local proxies are not written anywhere: download each one's `config.yml`
 ## Local proxies
 
 Open the Pages site, or serve the folder yourself (`python3 -m http.server`).
-For a local proxy, opening or pasting an existing `config.yml` only replaces the
-`lite` section; every other setting is kept.
+**Import config…** (in the top bar, or in a local proxy's settings) loads an
+existing `config.yml` from a file or pasted text, either as a new proxy or into
+the selected one. Only the `lite` section (and the proxy protocol settings) are
+edited; every other setting in the file is kept.
 
 ## Project layout
 
