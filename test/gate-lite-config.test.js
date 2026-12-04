@@ -172,7 +172,7 @@ test('modelFromInput', async () => {
     enabled: true,
     acceptProxyProtocol: false,
     trustedProxies: [],
-    routes: [{ hosts: ['a.com'], backends: ['x:1', 'y:1'], proxyProtocol: false, extra: {} }],
+    routes: [{ hosts: ['a.com'], backends: ['x:1', 'y:1'], proxyProtocol: false, extra: {}, targets: {} }],
   });
   assert.deepEqual(modelFromInput({ acceptProxyProtocol: true, trustedProxies: '10.0.0.0/8', routes: [] }).trustedProxies, ['10.0.0.0/8']);
   assert.throws(() => modelFromInput({ acceptProxyProtocol: 'yes', routes: [] }));

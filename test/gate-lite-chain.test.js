@@ -1,12 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createModel, createRoute } from '../src/gate-lite-config.js';
+import { createModel, createRoute, cloneModel, modelToInput, renderConfigYaml, diffModels } from '../src/gate-lite-config.js';
+import * as YAML from 'yaml';
 import {
   analyzeChain, downstreamFirst, hostMatches, normalizeAddress, firstMatchingRoute,
+  linkedProxy, setLink, pruneLinks,
 } from '../src/gate-lite-chain.js';
 
+/** Route spec: { host, backend, proxyProtocol, to: { [backend]: proxyId } } */
 function proxy(id, addresses, routes, opts = {}) {
-  const model = { ...createModel(), ...opts, routes: routes.map(createRoute) };
+  const model = {
+    ...createModel(),
+    ...opts,
+    routes: routes.map(({ to, ...r }) => {
+      const route = createRoute(r);
+      for (const [backend, target] of Object.entries(to || {})) setLink(route, backend, target);
+      return route;
+    }),
+  };
   return { id, name: id, addresses, model };
 }
 
@@ -25,19 +36,50 @@ test('hostMatches / normalizeAddress', () => {
   assert.equal(firstMatchingRoute({ routes: [createRoute({ host: '*', backend: 'x' })] }, 'a'), 0);
 });
 
+test('links are explicit and stored on the route, not in config.yml', () => {
+  const route = createRoute({ host: 'a.com', backend: ['10.0.0.5', 'other:1'] });
+  setLink(route, '10.0.0.5', 'eu');
+  assert.equal(linkedProxy(route, '10.0.0.5:25565'), 'eu'); // default port normalized
+  assert.equal(linkedProxy(route, 'other:1'), null);
+
+  // Survives cloning (workspace save/load), stays out of the file and the API, and is not a "change".
+  const model = { ...createModel(), routes: [route] };
+  const copy = cloneModel(JSON.parse(JSON.stringify(model)));
+  assert.equal(linkedProxy(copy.routes[0], '10.0.0.5'), 'eu');
+  assert.doesNotMatch(renderConfigYaml(copy, YAML), /targets|eu/);
+  assert.deepEqual(Object.keys(modelToInput(copy).routes[0]).sort(), ['backends', 'hosts', 'proxyProtocol']);
+  assert.deepEqual(diffModels({ ...createModel(), routes: [createRoute({ host: 'a.com', backend: ['10.0.0.5', 'other:1'] })] }, copy), []);
+
+  // Pruning: removed backends and removed proxies.
+  route.backends = ['other:1'];
+  pruneLinks(route);
+  assert.deepEqual(route.targets, {});
+  setLink(route, 'other:1', 'gone');
+  pruneLinks(route, new Set(['eu']));
+  assert.deepEqual(route.targets, {});
+
+  // A backend equal to another proxy's address is NOT a link by itself.
+  const edge = proxy('edge', [], [{ host: 'a.com', backend: '10.0.0.5:25565' }]);
+  const eu = proxy('eu', ['10.0.0.5:25565'], [{ host: 'z.com', backend: 'x:1' }]);
+  const r = analyzeChain([edge, eu]);
+  assert.deepEqual(r.links, []);
+  assert.deepEqual(codes(r), ['unlinked_proxy_address']);
+  assert.equal(r.proxyForAddress('10.0.0.5'), 'eu');
+});
+
 test('healthy two-level chain', () => {
   const edge = proxy('edge', ['203.0.113.10:25565'], [
-    { host: ['play.example.com', '*.mini.example.com'], backend: '10.0.0.5:25565', proxyProtocol: true },
+    { host: ['play.example.com', '*.mini.example.com'], backend: 'gate-eu:25565', proxyProtocol: true, to: { 'gate-eu:25565': 'eu' } },
     { host: 'direct.example.com', backend: '10.0.9.9:25565' },
   ]);
-  const eu = proxy('eu', ['10.0.0.5:25565'], [
+  // No addresses listed for eu: linking works without them.
+  const eu = proxy('eu', [], [
     { host: 'play.example.com', backend: '10.0.1.2:25565' },
     { host: '*.example.com', backend: '10.0.1.3:25565' },
   ], { acceptProxyProtocol: true, trustedProxies: ['203.0.113.0/24'] });
   const r = analyzeChain([edge, eu]);
   assert.deepEqual(r.issues, []);
-  assert.deepEqual(r.links, [{ from: 'edge', routeIndex: 0, backend: '10.0.0.5:25565', to: 'eu' }]);
-  assert.equal(r.proxyForBackend('10.0.0.5'), 'eu');
+  assert.deepEqual(r.links, [{ from: 'edge', routeIndex: 0, backend: 'gate-eu:25565', to: 'eu' }]);
   // Tree starts at edge; route 0 continues into eu's routes 0 and 1.
   assert.deepEqual(r.tree.map((t) => t.proxyId), ['edge']);
   const hop = r.tree[0].routes[0].backends[0];
@@ -46,11 +88,11 @@ test('healthy two-level chain', () => {
   assert.deepEqual(r.tree[0].routes[1].backends, [{ backend: '10.0.9.9:25565' }]);
 });
 
-test('proxy protocol mismatches, trust and missing hosts', () => {
+test('proxy protocol mismatches, trust, missing hosts and address mismatch', () => {
   const edge = proxy('edge', ['203.0.113.10:25565'], [
-    { host: 'a.example.com', backend: 'eu:25565', proxyProtocol: true },
-    { host: 'b.example.com', backend: 'us:25565' },
-    { host: '*.c.example.com', backend: 'us:25565' },
+    { host: 'a.example.com', backend: 'eu:25565', proxyProtocol: true, to: { 'eu:25565': 'eu' } },
+    { host: 'b.example.com', backend: 'us:25565', to: { 'us:25565': 'us' } },
+    { host: '*.c.example.com', backend: 'us:25565', to: { 'us:25565': 'us' } },
   ]);
   const eu = proxy('eu', ['eu:25565'], [{ host: 'z.example.com', backend: 'x:1' }]);
   const us = proxy('us', ['us:25565'], [
@@ -68,24 +110,28 @@ test('proxy protocol mismatches, trust and missing hosts', () => {
   // Public upstream address is not in Gate's default trusted ranges.
   const eu2 = proxy('eu', ['eu:25565'], [{ host: 'a.example.com', backend: 'x:1' }], { acceptProxyProtocol: true });
   assert.deepEqual(codes(analyzeChain([edge, eu2])).filter((c) => c === 'upstream_not_trusted'), ['upstream_not_trusted']);
+
+  // Linked backend that isn't the target's listed address.
+  const eu3 = proxy('eu', ['10.0.0.5:25565'], [{ host: 'a.example.com', backend: 'x:1' }], { acceptProxyProtocol: true });
+  assert.ok(codes(analyzeChain([edge, eu3])).includes('address_mismatch'));
 });
 
-test('loops, self links, disabled downstream, duplicate addresses', () => {
-  const a = proxy('a', ['a:25565'], [{ host: 'x.com', backend: 'b:25565' }]);
-  const b = proxy('b', ['b:25565'], [{ host: '*', backend: 'a:25565' }]);
+test('loops, self links, disabled downstream, links to missing proxies', () => {
+  const a = proxy('a', [], [{ host: 'x.com', backend: 'b:25565', to: { 'b:25565': 'b' } }]);
+  const b = proxy('b', [], [{ host: '*', backend: 'a:25565', to: { 'a:25565': 'a' } }]);
   const r = analyzeChain([a, b]);
   assert.ok(r.issues.some((i) => i.code === 'routing_loop' && /a → b → a|b → a → b/.test(i.message)));
   assert.equal(r.tree.length, 2); // no entry proxy: everything is shown
 
-  const self = proxy('s', ['s:25565'], [{ host: 'x.com', backend: 's:25565' }]);
+  const self = proxy('s', [], [{ host: 'x.com', backend: 's:25565', to: { 's:25565': 's' } }]);
   assert.deepEqual(codes(analyzeChain([self])), ['self_loop']);
 
-  const off = proxy('off', ['off:25565'], [{ host: 'x.com', backend: 'y:1' }], { enabled: false });
-  const up = proxy('up', [], [{ host: 'x.com', backend: 'off:25565' }]);
+  const off = proxy('off', [], [{ host: 'x.com', backend: 'y:1' }], { enabled: false });
+  const up = proxy('up', [], [{ host: 'x.com', backend: 'off:25565', to: { 'off:25565': 'off' } }]);
   assert.deepEqual(codes(analyzeChain([up, off])), ['downstream_disabled']);
 
-  const dup = analyzeChain([proxy('p', ['h:1'], []), proxy('q', ['h:1'], [])]);
-  assert.deepEqual(codes(dup), ['duplicate_address']);
+  // Link to a proxy that is not in the workspace is ignored.
+  assert.deepEqual(analyzeChain([up]).links, []);
 });
 
 test('downstreamFirst orders targets before their upstreams', () => {

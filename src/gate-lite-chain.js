@@ -5,12 +5,19 @@
  *
  * A proxy is described as:
  *   { id: string, name: string, addresses: string[], model }
- * where `addresses` are the host:port values other proxies use to reach it
- * (e.g. "10.0.0.5:25565"), and `model` is a gate-lite-config model.
+ * where `model` is a gate-lite-config model and `addresses` (optional) are
+ * the host:port values other proxies use to reach this Gate.
  *
- * A route on proxy A whose backend equals one of proxy B's addresses is a
- * link A → B. Gate lite forwards the player's original virtual host, so B
- * routes the same host names again.
+ * Links are explicit: the user says which backend of a route leads into
+ * which proxy. They are stored on the route as editor-only metadata,
+ *   route.targets = { [normalizeAddress(backend)]: proxyId }
+ * and never written to config.yml. Gate lite forwards the player's original
+ * virtual host, so the target proxy routes the same host names again.
+ *
+ * `addresses` are only used for convenience and consistency checks: filling
+ * in a backend when the user picks a proxy, checking that a linked backend
+ * really is that proxy's address, checking the upstream against the
+ * downstream's trusted proxies, and suggesting links the user may have missed.
  */
 import { DEFAULT_TRUSTED_PROXIES, ipInCidr, parseBackend, parseIp } from './gate-lite-config.js';
 
@@ -20,6 +27,43 @@ export function normalizeAddress(addr) {
   if (parsed.error) return null;
   const host = parsed.host.toLowerCase().replace(/\.$/, '');
   return host.includes(':') ? `[${host}]:${parsed.port}` : `${host}:${parsed.port}`;
+}
+
+/** Key under which a backend's link is stored in `route.targets`. */
+export function targetKey(backend) {
+  return normalizeAddress(backend) ?? String(backend ?? '').trim().toLowerCase();
+}
+
+/** Proxy id that `backend` of `route` is linked to, or null. */
+export function linkedProxy(route, backend) {
+  return route.targets?.[targetKey(backend)] ?? null;
+}
+
+/**
+ * Link (or with proxyId = null, unlink) a backend of a route. Mutates the
+ * route and also drops links for backends the route no longer has.
+ */
+export function setLink(route, backend, proxyId) {
+  const targets = { ...(route.targets || {}) };
+  const key = targetKey(backend);
+  if (proxyId) targets[key] = proxyId;
+  else delete targets[key];
+  route.targets = targets;
+  pruneLinks(route);
+  return route;
+}
+
+/**
+ * Remove links for backends that are no longer on the route, or (when
+ * `proxyIds` is given) that point at proxies that no longer exist.
+ */
+export function pruneLinks(route, proxyIds = null) {
+  if (!route.targets) return route;
+  const keys = new Set(route.backends.map(targetKey));
+  for (const [key, id] of Object.entries(route.targets)) {
+    if (!keys.has(key) || (proxyIds && !proxyIds.has(id))) delete route.targets[key];
+  }
+  return route;
 }
 
 /** Gate-style host matching: case-insensitive, `*` = any run of characters, `?` = one character. */
@@ -47,7 +91,7 @@ const isWildcard = (h) => /[*?]/.test(h);
  *   issues: [{ level: 'error'|'warning', code, proxyId, routeIndex|null,
  *              relatedProxyId|null, message }],
  *   tree:   [{ proxyId, routes: [RouteNode] }]   // entry proxies and the paths from them
- *   proxyForBackend(backend) -> proxyId | null
+ *   proxyForAddress(backend) -> proxyId | null   // whose listed address this is
  * }
  * RouteNode = { proxyId, routeIndex, route,
  *               backends: [{ backend, proxyId?, cycle?, children?: RouteNode[] }] }
@@ -67,30 +111,36 @@ export function analyzeChain(proxies) {
     issues.push({ level, code, proxyId, routeIndex, relatedProxyId, message });
   };
 
-  // Address -> proxy
+  // Listed address -> proxy (for suggestions and consistency checks only).
   const addressIndex = new Map();
   for (const p of proxies) {
     for (const addr of p.addresses || []) {
       const key = normalizeAddress(addr);
-      if (!key) continue;
-      const other = addressIndex.get(key);
-      if (other && other !== p.id) {
-        issue('warning', 'duplicate_address', p.id, null, other,
-          `Address ${addr} is also advertised by ${nameOf(other)}.`);
-      } else {
-        addressIndex.set(key, p.id);
-      }
+      if (key && !addressIndex.has(key)) addressIndex.set(key, p.id);
     }
   }
-  const proxyForBackend = (backend) => addressIndex.get(normalizeAddress(backend)) ?? null;
+  const proxyForAddress = (backend) => addressIndex.get(normalizeAddress(backend)) ?? null;
+  const targetOf = (route, backend) => {
+    const id = linkedProxy(route, backend);
+    return id && byId.has(id) ? id : null;
+  };
 
-  // Links
+  // Links, plus backends that look like a proxy but are not linked.
   const links = [];
   for (const p of proxies) {
     p.model.routes.forEach((route, routeIndex) => {
       for (const backend of route.backends) {
-        const to = proxyForBackend(backend);
-        if (to) links.push({ from: p.id, routeIndex, backend, to });
+        const to = targetOf(route, backend);
+        if (to) {
+          links.push({ from: p.id, routeIndex, backend, to });
+          continue;
+        }
+        const looksLike = proxyForAddress(backend);
+        if (looksLike && looksLike !== p.id) {
+          issue('warning', 'unlinked_proxy_address', p.id, routeIndex, looksLike,
+            `Backend ${backend} is ${nameOf(looksLike)}'s address, but it is not linked to ${nameOf(looksLike)}. `
+            + 'Link it to check this route against that proxy.');
+        }
       }
     });
   }
@@ -103,8 +153,14 @@ export function analyzeChain(proxies) {
     const at = [link.from, link.routeIndex, link.to];
 
     if (link.from === link.to) {
-      issue('error', 'self_loop', ...at, `Backend ${link.backend} is this proxy itself.`);
+      issue('error', 'self_loop', ...at, `Backend ${link.backend} is linked to this proxy itself.`);
       continue;
+    }
+    const known = (to.addresses || []).map(normalizeAddress).filter(Boolean);
+    if (known.length && !known.includes(normalizeAddress(link.backend))) {
+      issue('warning', 'address_mismatch', ...at,
+        `Backend ${link.backend} is linked to ${to.name}, but ${to.name}'s address is listed as `
+        + `${to.addresses.join(', ')}. Check the backend or ${to.name}'s address.`);
     }
     if (!to.model.enabled) {
       issue('error', 'downstream_disabled', ...at,
@@ -154,8 +210,9 @@ export function analyzeChain(proxies) {
       const p = byId.get(proxyId);
       const idx = firstMatchingRoute(p.model, host);
       if (idx === -1) return;
-      for (const backend of p.model.routes[idx].backends) {
-        const next = proxyForBackend(backend);
+      const route = p.model.routes[idx];
+      for (const backend of route.backends) {
+        const next = targetOf(route, backend);
         if (!next || next === proxyId) continue; // self loops reported above
         if (path.includes(next)) {
           const cycle = [...path.slice(path.indexOf(next)), next].map(nameOf).join(' → ');
@@ -183,7 +240,7 @@ export function analyzeChain(proxies) {
       routeIndex,
       route,
       backends: route.backends.map((backend) => {
-        const next = proxyForBackend(backend);
+        const next = targetOf(route, backend);
         if (!next) return { backend };
         if (path.includes(next)) return { backend, proxyId: next, cycle: true };
         const target = byId.get(next);
@@ -199,7 +256,7 @@ export function analyzeChain(proxies) {
     routes: p.model.routes.map((_, i) => build(p.id, i, [p.id])),
   }));
 
-  return { links, issues, tree, proxyForBackend };
+  return { links, issues, tree, proxyForAddress };
 }
 
 /**

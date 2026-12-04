@@ -18,20 +18,16 @@
         <p class="sub">Domain → backend routes for <a href="https://gate.minekube.com/guide/lite" target="_blank" rel="noopener">Gate lite mode</a></p>
       </div>
     </div>
-    <div class="actions" id="local-actions">
-      <button type="button" id="btn-new" class="ghost">New</button>
-      <label class="button ghost" for="file-input">Open file…</label>
-      <input type="file" id="file-input" accept=".yml,.yaml,.json,text/yaml,application/json" hidden>
-      <button type="button" id="btn-paste" class="ghost">Paste YAML…</button>
-      <button type="button" id="btn-connect">Connect to server…</button>
-    </div>
-    <div class="actions" id="server-actions" hidden>
-      <button type="button" id="btn-add-proxy">+ Add proxy…</button>
-      <button type="button" id="btn-disconnect" class="ghost">Disconnect all</button>
+    <div class="actions">
+      <button type="button" id="btn-add-local">+ New proxy</button>
+      <button type="button" id="btn-connect" title="Add a proxy whose config file is managed by a gate-lite-editor server">Connect to server…</button>
+      <button type="button" id="btn-export-workspace" class="ghost" title="Save all proxies and their links as a JSON file">Save workspace</button>
+      <label class="button ghost" for="workspace-input" title="Replace the workspace with a saved one">Load workspace…</label>
+      <input type="file" id="workspace-input" accept=".json,application/json" hidden>
     </div>
   </header>
 
-  <nav id="proxy-tabs" class="proxy-tabs" aria-label="Connected proxies" hidden></nav>
+  <nav id="proxy-tabs" class="proxy-tabs" aria-label="Proxies"></nav>
 
   <main class="layout">
     <section id="chain-panel" class="panel chain" aria-labelledby="chain-title" hidden>
@@ -39,7 +35,7 @@
         <h2 id="chain-title">Chain overview</h2>
         <span id="chain-summary" class="chain-summary"></span>
       </div>
-      <p class="hint">How player traffic flows through the connected proxies. A backend that matches another proxy's advertised address (<code>--address</code>) continues into that proxy's routes for the same host.</p>
+      <p class="hint">How player traffic flows through your proxies. A backend you link to another proxy continues into that proxy's routes for the same host, because Gate lite forwards the hostname the player connected with.</p>
       <ul id="chain-issues" class="issues"></ul>
       <div id="chain-tree" class="chain-tree"></div>
     </section>
@@ -54,6 +50,29 @@
         </label>
       </div>
       <div id="server-banner" class="banner error" role="alert" hidden></div>
+      <div class="settings proxy-meta">
+        <div class="meta-grid">
+          <label class="field">
+            <span>Proxy name</span>
+            <input type="text" id="proxy-name" autocomplete="off" spellcheck="false" placeholder="edge">
+          </label>
+          <label class="field" title="Used to fill in backends when another proxy sends traffic here, and to check proxy protocol trust">
+            <span>Address other proxies use to reach it (optional)</span>
+            <input type="text" id="proxy-addresses" autocomplete="off" spellcheck="false" placeholder="10.0.0.5:25565">
+          </label>
+        </div>
+        <div id="local-source" class="source">
+          <span class="muted">Stored in this browser.</span>
+          <label class="button ghost small" for="file-input">Open config.yml…</label>
+          <input type="file" id="file-input" accept=".yml,.yaml,.json,text/yaml,application/json" hidden>
+          <button type="button" id="btn-paste" class="ghost small">Paste YAML…</button>
+          <button type="button" id="btn-new" class="ghost small">Clear routes</button>
+        </div>
+        <div id="server-source" class="source" hidden>
+          <span id="server-where" class="muted"></span>
+          <button type="button" id="btn-signin" class="small" hidden>Sign in…</button>
+        </div>
+      </div>
       <div class="settings">
         <label class="switch" title="config.proxyProtocol">
           <input type="checkbox" id="accept-pp">
@@ -103,7 +122,7 @@
   <dialog id="connect-dialog">
     <form id="connect-form">
       <h2 id="connect-title">Connect to server</h2>
-      <p class="hint">Sign in to a <code>gate-lite-editor</code> server running next to a Gate proxy. Connect to several to edit a chain of proxies together. Changes are written only after you review and confirm them.</p>
+      <p class="hint">Add a proxy whose config file is managed by a <code>gate-lite-editor</code> server running next to Gate. It joins the workspace like any other proxy, and you can link it with the others. Its file is written only after you review and confirm the changes.</p>
       <div class="form-grid">
         <label class="field" id="connect-url-field">
           <span>Server URL</span>

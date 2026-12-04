@@ -3,14 +3,18 @@
 # Gate Lite Config Editor
 
 A web editor for the **lite mode** of [Gate](https://gate.minekube.com/guide/lite),
-the Minecraft reverse proxy by Minekube. It has two modes:
+the Minecraft reverse proxy by Minekube. Live at
+<https://felix920506.github.io/gate-proxy-config-editor/>.
 
-- **Static mode** (GitHub Pages): edit routes in the browser, then copy or download
-  `config.yml`. Live at <https://felix920506.github.io/gate-proxy-config-editor/>.
-- **Server mode**: run the small backend next to Gate. It writes Gate's config
-  file for you after you confirm the changes. You can connect to several Gate
-  proxies at once and edit a chain of them together (see
-  [Chained proxies](#chained-proxies)).
+The editor holds a **workspace** of one or more Gate proxies, each in its own tab.
+You can link a route on one proxy to another proxy to describe a chain, and the
+editor checks that the proxies agree (see [Chained proxies](#chained-proxies)).
+Each proxy is one of:
+
+- **Local**: edited in the browser, then copied or downloaded as `config.yml`.
+- **Server**: managed by the small backend running next to that Gate, which
+  writes its config file after you confirm the changes (see
+  [Server mode](#server-mode)).
 
 What the editor handles:
 
@@ -28,6 +32,9 @@ GATE_EDITOR_PASSWORD='change-me' node server/main.js --config /path/to/gate/conf
   --name edge --address 203.0.113.10:25565
 # open http://127.0.0.1:8080 and sign in as "admin"
 ```
+
+`--name` and `--address` are optional. They only pre-fill the proxy's name and
+address when it joins a workspace; links are still made by hand.
 
 Run the server as a user that can write the config file and its directory.
 The server only writes the file; it doesn't signal Gate. Check whether your Gate
@@ -77,7 +84,7 @@ password with every request, so if the server is reachable beyond localhost, use
 `--tls-cert`/`--tls-key` or put it behind an HTTPS reverse proxy.
 
 To use the GitHub Pages UI with your server, start the server with
-`--cors-origin https://felix920506.github.io`. Then click **Connect to server…**.
+`--cors-origin https://felix920506.github.io`. Then click **Connect to server…**; the server joins the workspace as a proxy.
 The server must use HTTPS, because browsers block calls from an HTTPS page to a
 plain-HTTP server.
 
@@ -127,67 +134,70 @@ curl -s -u admin:change-me -X PUT localhost:8080/api/config \
 
 You can put Gate proxies in a chain, for example an edge Gate that sends
 `play.example.com` to a regional Gate, which sends it on to the game server.
-To manage the chain, run a `gate-lite-editor` server next to each Gate. Then
-open the editor and use **+ Add proxy…** to connect to each one. Each proxy
-gets its own tab.
+Gate lite forwards the hostname the player connected with, so the regional Gate
+routes the same hostname again.
 
-Start each server with `--address`. Give it the host:port that the other proxies
-use as a backend to reach this Gate:
+1. Add a tab for each Gate with **+ New proxy** (or **Connect to server…** for a
+   Gate managed by a backend). Give each a name.
+2. Optionally fill in **Address other proxies use to reach it**, e.g.
+   `10.0.0.5:25565`. A server proxy takes this from `--address`.
+3. On the upstream proxy, say where each backend leads. Under every route, each
+   backend has a selector: **Game server (end of chain)** or **Proxy: eu**.
+   **+ Send to another proxy…** adds a proxy's address as a new backend and
+   links it in one step.
 
-```sh
-# on the regional Gate
-GATE_EDITOR_PASSWORD=… node server/main.js -c config.yml --name eu --address 10.0.0.5:25565
-```
+Links are yours to set. A backend that happens to equal another proxy's address
+is only flagged as a suggestion, not linked automatically. Links are stored in
+the workspace, never in `config.yml`.
 
-If a route on one proxy has a backend that matches another proxy's address, the
-editor treats that as a link. A link means the route continues into the other
-proxy, which matches the same host name again. (Lite mode forwards the player's
-original virtual host.)
-
-**Chain overview.** This panel shows the path traffic takes from each entry
-proxy. It also lists problems with the chain:
+**Chain overview.** With two or more proxies, this panel shows the path traffic
+takes from each entry proxy (one that no other proxy links to). It also lists
+problems with the chain:
 
 | Problem | Level |
 |---|---|
 | A route sends proxy protocol, but the next Gate doesn't accept it | error |
 | The next Gate has no route for a forwarded host | error (warning if a wildcard is only partly covered) |
 | Lite mode is turned off on the next Gate | error |
-| A routing loop, or a route that points back at its own proxy | error |
+| A routing loop, or a route linked to its own proxy | error |
 | The next Gate accepts proxy protocol, but the route doesn't send it | warning |
-| The upstream's advertised IP isn't in the next Gate's trusted proxies (Gate's default trusts only private networks) | warning |
-| Two proxies advertise the same address | warning |
+| The upstream's address isn't in the next Gate's trusted proxies (Gate's default trusts only private networks) | warning |
+| A linked backend isn't the address listed for that proxy | warning |
+| A backend equals another proxy's address but isn't linked | warning |
 
-Routes involved in a problem are flagged in the editor. Clicking a problem
-jumps to the route where it occurs.
+Routes involved in a problem are flagged in the editor and on the tabs.
+Clicking a problem jumps to the route where it occurs.
 
-**Applying.** **Review & apply** covers every proxy you've edited, all on one
-screen, including the chain checks. An error in the chain blocks the apply. The
-files are then written one at a time, downstream proxies first, so new routes
-exist before traffic is sent to them.
+**Saving the workspace.** The workspace is kept in this browser's local storage.
+**Save workspace** downloads it as JSON (proxies, routes, links and server URLs,
+never passwords) and **Load workspace…** restores it, e.g. on another machine.
+Server passwords are kept only for the browser tab session.
 
-Each write still checks its own file revision. If one write fails, the files
-already written stay written, and the dialog lists which ones were written,
-which failed, and which weren't attempted.
+**Applying to servers.** **Review & apply** covers every server proxy you've
+edited, all on one screen, including the chain checks. An error in the chain
+blocks the apply. The files are then written one at a time, downstream proxies
+first, so new routes exist before traffic is sent to them. Each write still
+checks its own file revision. If one write fails, the files already written
+stay written, and the dialog lists which ones were written, which failed, and
+which weren't attempted. Because the files don't change at the same moment,
+switching proxy protocol on a link can make connections fail briefly between
+the two writes.
 
-The files are not changed at exactly the same moment. When you switch proxy
-protocol on a link, connections can fail for a moment between the two writes.
+Local proxies are not written anywhere: download each one's `config.yml`
+(named after the proxy when the workspace has several).
 
 **Notes:**
 
-- **Matching:** linking compares addresses as written (`host:port`, with a
-  default port of 25565), so a backend `gate-eu.internal:25565` only links to
-  a proxy that advertises that exact address. Add every form you use with
-  repeated `--address` flags.
-- **Trust check:** this uses the upstream proxy's *advertised* address. If it
+- **Trust check:** this uses the upstream proxy's listed address. If it
   connects out from a different IP, treat that warning as a hint.
 - **Separate servers:** to use the editor served by one backend with the
   others, start the others with `--cors-origin <that backend's URL>`.
 
-## Static mode
+## Local proxies
 
 Open the Pages site, or serve the folder yourself (`python3 -m http.server`).
-There, opening or pasting an existing `config.yml` only replaces the `lite`
-section; every other setting is kept.
+For a local proxy, opening or pasting an existing `config.yml` only replaces the
+`lite` section; every other setting is kept.
 
 ## Project layout
 
@@ -195,7 +205,7 @@ section; every other setting is kept.
 index.html               page markup
 src/gate-lite-config.js  core logic (no DOM, no hard dependencies)
 src/gate-lite-chain.js   chained-proxy analysis (links, checks, traffic tree, apply order)
-src/app.js               browser UI (static and server mode)
+src/app.js               browser UI (workspace of local and server proxies)
 src/style.css            styles (light and dark)
 server/main.js           CLI entry point
 server/handler.js        HTTP API, auth, CORS, static file serving
@@ -212,9 +222,11 @@ and output. It provides:
 - strict checks: `findUnsupportedFields`, `modelFromInput`
 - change summaries: `diffModels`, `diffLines`
 
-`src/gate-lite-chain.js` analyses several proxies together. Pass
+`src/gate-lite-chain.js` analyses several proxies together. Links are stored on
+each route as `route.targets` (`{ "host:port": proxyId }`); `setLink(route,
+backend, proxyId)` and `linkedProxy(route, backend)` manage them. Pass
 `analyzeChain([{ id, name, addresses, model }])` and it returns
-`{ links, issues, tree, proxyForBackend }`. `downstreamFirst(ids, links)` gives
+`{ links, issues, tree, proxyForAddress }`. `downstreamFirst(ids, links)` gives
 a safe order to apply changes in.
 
 ## Tests

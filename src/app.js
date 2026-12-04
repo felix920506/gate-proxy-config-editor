@@ -1,6 +1,11 @@
 // Browser UI for the Gate lite config editor. All config logic lives in
-// gate-lite-config.js and gate-lite-chain.js; this file wires them to the
-// DOM and, in server mode, to one or more gate-lite-editor HTTP APIs.
+// gate-lite-config.js and gate-lite-chain.js; this file wires them to the DOM.
+//
+// The editor holds a *workspace*: one or more Gate proxies. Each proxy is
+// either local (edited in the browser, exported as config.yml) or connected
+// to a gate-lite-editor server that writes its config file. The user links a
+// route's backend to another proxy in the workspace to describe a chain;
+// those links are stored in the workspace only, never in config.yml.
 import * as YAML from 'https://cdn.jsdelivr.net/npm/yaml@2.6.1/+esm';
 import {
   cloneModel,
@@ -15,12 +20,22 @@ import {
   describeRoute,
   modelToInput,
 } from './gate-lite-config.js';
-import { analyzeChain, downstreamFirst } from './gate-lite-chain.js';
+import {
+  analyzeChain,
+  downstreamFirst,
+  linkedProxy,
+  setLink,
+  pruneLinks,
+  targetKey,
+  normalizeAddress,
+} from './gate-lite-chain.js';
 
-const STORAGE_KEY = 'gate-lite-editor:v1';
-const SESSION_KEY = 'gate-lite-editor:servers';
+const WORKSPACE_KEY = 'gate-lite-editor:workspace:v2';
+const LEGACY_KEY = 'gate-lite-editor:v1';
+const AUTH_KEY = 'gate-lite-editor:auth';
 const RECENT_KEY = 'gate-lite-editor:recent';
 const SERVICE_NAME = 'gate-lite-editor';
+const WORKSPACE_FORMAT = 'gate-lite-editor/workspace';
 
 const $ = (sel) => document.querySelector(sel);
 const els = {
@@ -30,16 +45,22 @@ const els = {
   acceptPp: $('#accept-pp'),
   trustedField: $('#trusted-field'),
   trusted: $('#trusted-proxies'),
+  proxyName: $('#proxy-name'),
+  proxyAddresses: $('#proxy-addresses'),
+  localSource: $('#local-source'),
+  serverSource: $('#server-source'),
+  serverWhere: $('#server-where'),
+  signIn: $('#btn-signin'),
   routesTitle: $('#routes-title'),
+  outputTitle: $('#output-title'),
   yaml: $('#yaml-out'),
   issues: $('#issues'),
   baseNote: $('#base-note'),
   fileInput: $('#file-input'),
+  workspaceInput: $('#workspace-input'),
   pasteDialog: $('#paste-dialog'),
   pasteText: $('#paste-text'),
   pasteError: $('#paste-error'),
-  localActions: $('#local-actions'),
-  serverActions: $('#server-actions'),
   tabs: $('#proxy-tabs'),
   serverBanner: $('#server-banner'),
   serverStatus: $('#server-status'),
@@ -64,15 +85,14 @@ const els = {
   reviewApply: $('#review-apply'),
 };
 
-// Local mode: a draft in localStorage, optionally layered over an imported
-// file so unrelated settings survive the round trip.
-const local = loadState() ?? starterState();
-
-// Server mode: one entry per connected gate-lite-editor server.
-//   { id (= baseUrl), baseUrl, auth, username, name, addresses, path, exists,
-//     revision, unsupported, serverModel, state: { model, baseText, baseName } }
-// `serverModel` is what is on disk; `state.model` is the working copy that
-// becomes the new file.
+// Workspace. Each proxy:
+//   { id, name, addresses: string[], kind: 'local'|'server', pristine?,
+//     model,                      // working copy; routes carry link `targets`
+//     baseText, baseName,         // local only: imported file kept underneath
+//     server?: { baseUrl, username, path, exists, revision, unsupported,
+//                serverModel,     // what is on disk (null if unknown)
+//                auth, status: 'ok'|'signed-out'|'offline', error } }
+// `auth` and `status` are runtime only and never written to localStorage.
 let proxies = [];
 let activeId = null;
 // Set when the page itself is served by a gate-lite-editor backend.
@@ -81,15 +101,39 @@ let sameOriginBase = null;
 let renderedYaml = '';
 let chain = null; // analyzeChain() result for the working models
 
-const active = () => proxies.find((p) => p.id === activeId) ?? null;
-const serverMode = () => proxies.length > 0;
-const state = () => active()?.state ?? local;
-const proxyName = (p) => p.name || new URL(p.baseUrl).host;
+const active = () => proxies.find((p) => p.id === activeId) ?? proxies[0];
+const byId = (id) => proxies.find((p) => p.id === id) ?? null;
+const proxyName = (p) => p?.name?.trim() || 'Unnamed proxy';
+const isServer = (p) => p?.kind === 'server';
+const serverHost = (p) => new URL(p.server.baseUrl).host;
 
-function starterState() {
+function newId() {
+  return globalThis.crypto?.randomUUID?.()
+    ?? `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function nextProxyName() {
+  const used = new Set(proxies.map((p) => proxyName(p).toLowerCase()));
+  for (let n = proxies.length + 1; ; n += 1) if (!used.has(`proxy ${n}`)) return `Proxy ${n}`;
+}
+
+function localProxy({ name, model, baseText = '', baseName = '', addresses = [], pristine = false }) {
+  return {
+    id: newId(),
+    name,
+    addresses,
+    kind: 'local',
+    model: cloneModel(model ?? createModel()),
+    baseText,
+    baseName,
+    pristine,
+  };
+}
+
+function starterProxy() {
   const model = createModel();
   model.routes.push(createRoute({ host: 'play.example.com', backend: '10.0.0.2:25565' }));
-  return { model, baseText: '', baseName: '' };
+  return localProxy({ name: 'Proxy 1', model, pristine: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -121,32 +165,98 @@ function writeJson(kind, key, value) {
   }
 }
 
-function loadState() {
-  const s = readJson('local', STORAGE_KEY);
-  if (!s || !Array.isArray(s.model?.routes)) return null;
-  return {
-    model: cloneModel(s.model),
-    baseText: typeof s.baseText === 'string' ? s.baseText : '',
-    baseName: typeof s.baseName === 'string' ? s.baseName : '',
+const str = (v) => (typeof v === 'string' ? v : '');
+
+function reviveProxy(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : newId(),
+    name: str(raw.name),
+    addresses: splitList(raw.addresses),
+    kind: raw.kind === 'server' ? 'server' : 'local',
+    model: cloneModel(raw.model && typeof raw.model === 'object' ? raw.model : {}),
+    baseText: str(raw.baseText),
+    baseName: str(raw.baseName),
+    pristine: raw.pristine === true,
   };
+  if (p.kind === 'server') {
+    const s = raw.server || {};
+    if (typeof s.baseUrl !== 'string') return null;
+    p.baseText = '';
+    p.baseName = '';
+    p.server = {
+      baseUrl: s.baseUrl,
+      username: str(s.username),
+      path: str(s.path),
+      exists: s.exists === true,
+      revision: typeof s.revision === 'string' ? s.revision : null,
+      unsupported: Array.isArray(s.unsupported) ? s.unsupported : [],
+      serverModel: s.serverModel && typeof s.serverModel === 'object' ? cloneModel(s.serverModel) : null,
+      auth: null,
+      status: 'signed-out',
+      error: '',
+    };
+  }
+  return p;
 }
 
-function saveState() {
-  if (!serverMode()) writeJson('local', STORAGE_KEY, local);
+function serializeProxy(p) {
+  const out = {
+    id: p.id,
+    name: p.name,
+    addresses: p.addresses,
+    kind: p.kind,
+    model: p.model,
+  };
+  if (p.kind === 'local') Object.assign(out, { baseText: p.baseText, baseName: p.baseName, pristine: p.pristine || undefined });
+  if (p.server) {
+    const { auth, status, error, ...server } = p.server; // never persist credentials
+    out.server = server;
+  }
+  return out;
 }
 
-/** Connections for this tab session (with credentials). */
-function saveSession() {
-  writeJson('session', SESSION_KEY, proxies.length
-    ? proxies.map(({ baseUrl, auth, username }) => ({ baseUrl, auth, username }))
-    : null);
+/** Proxies from a stored or imported workspace, with dangling links removed. */
+function reviveWorkspace(data) {
+  const list = Array.isArray(data?.proxies) ? data.proxies.map(reviveProxy).filter(Boolean) : [];
+  const seen = new Set();
+  for (const p of list) {
+    if (seen.has(p.id)) p.id = newId();
+    seen.add(p.id);
+  }
+  pruneAllLinks(list);
+  return list;
 }
 
-function loadSession() {
-  const list = readJson('session', SESSION_KEY);
-  return Array.isArray(list)
-    ? list.filter((s) => typeof s?.baseUrl === 'string' && typeof s?.auth === 'string')
-    : [];
+function loadWorkspace() {
+  const ws = readJson('local', WORKSPACE_KEY);
+  const list = reviveWorkspace(ws);
+  if (list.length) {
+    return { list, activeId: list.some((p) => p.id === ws.activeId) ? ws.activeId : list[0].id };
+  }
+  // Single-config draft from before workspaces existed.
+  const legacy = readJson('local', LEGACY_KEY);
+  const first = legacy && Array.isArray(legacy.model?.routes)
+    ? localProxy({ name: 'Proxy 1', model: legacy.model, baseText: str(legacy.baseText), baseName: str(legacy.baseName) })
+    : starterProxy();
+  return { list: [first], activeId: first.id };
+}
+
+function saveWorkspace() {
+  writeJson('local', WORKSPACE_KEY, { activeId, proxies: proxies.map(serializeProxy) });
+}
+
+/** Credentials for this browser tab session only. */
+function storeAuth(baseUrl, auth, username) {
+  const all = readJson('session', AUTH_KEY) || {};
+  if (auth) all[baseUrl] = { auth, username };
+  else delete all[baseUrl];
+  writeJson('session', AUTH_KEY, all);
+}
+
+function storedAuth(baseUrl) {
+  const a = (readJson('session', AUTH_KEY) || {})[baseUrl];
+  return typeof a?.auth === 'string' ? a : null;
 }
 
 /** Recently used servers (no credentials), for the connect form. */
@@ -161,6 +271,30 @@ function recentServers() {
 }
 
 // ---------------------------------------------------------------------------
+// Links
+// ---------------------------------------------------------------------------
+
+function pruneAllLinks(list = proxies) {
+  const ids = new Set(list.map((p) => p.id));
+  for (const p of list) for (const r of p.model.routes) pruneLinks(r, ids);
+}
+
+/** Copy links from an old model onto a freshly loaded one, by backend address. */
+function carryLinks(oldModel, newModel) {
+  const known = new Map();
+  for (const r of oldModel?.routes || []) {
+    for (const [key, id] of Object.entries(r.targets || {})) if (!known.has(key)) known.set(key, id);
+  }
+  for (const r of newModel.routes) {
+    for (const b of r.backends) {
+      const id = known.get(targetKey(b));
+      if (id) setLink(r, b, id);
+    }
+  }
+  return newModel;
+}
+
+// ---------------------------------------------------------------------------
 // Small DOM helpers
 // ---------------------------------------------------------------------------
 
@@ -169,6 +303,15 @@ function el(tag, className, ...children) {
   if (className) node.className = className;
   node.append(...children.filter((c) => c != null && c !== false));
   return node;
+}
+
+function option(value, label, { selected = false, disabled = false } = {}) {
+  const o = document.createElement('option');
+  o.value = value;
+  o.textContent = label;
+  o.selected = selected;
+  o.disabled = disabled;
+  return o;
 }
 
 function issueItem({ level, message }) {
@@ -189,14 +332,58 @@ function proxyPill(p, { button = false } = {}) {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/** Full rebuild of the editor for the active document (structural changes). */
+function renderAll() {
+  renderProxyPanel();
+  renderRoutes();
+}
+
+/** Proxy identity, where its config comes from, and the mode-specific buttons. */
+function renderProxyPanel() {
+  const p = active();
+  const server = isServer(p);
+  for (const node of document.querySelectorAll('.server-only')) node.hidden = !server;
+  for (const node of document.querySelectorAll('.local-only')) node.hidden = server;
+  els.outputTitle.textContent = server ? 'New config.yml' : 'config.yml';
+
+  if (document.activeElement !== els.proxyName) els.proxyName.value = p.name;
+  if (document.activeElement !== els.proxyAddresses) els.proxyAddresses.value = joinList(p.addresses);
+
+  els.localSource.hidden = server;
+  els.serverSource.hidden = !server;
+  if (server) {
+    const s = p.server;
+    const state = s.status === 'ok'
+      ? null
+      : el('span', `badge ${s.status === 'offline' ? 'error' : 'dirty'}`, s.status === 'offline' ? 'unreachable' : 'signed out');
+    els.serverWhere.replaceChildren(
+      'Server ', el('code', null, serverHost(p)),
+      s.path ? ' · ' : null, s.path ? el('code', null, s.path) : null,
+      state ? ' ' : null, state,
+    );
+    els.signIn.hidden = s.status === 'ok';
+  }
+
+  const unsupported = server ? p.server.unsupported : [];
+  els.serverBanner.hidden = unsupported.length === 0;
+  if (unsupported.length) {
+    const list = el('ul', null, ...unsupported.map(({ path, message }) => el('li', null, el('code', null, path), ` — ${message}`)));
+    els.serverBanner.replaceChildren(
+      el('strong', null, `${proxyName(p)}: the config file contains settings this editor does not support.`),
+      list,
+      el('p', null, 'Applying changes to this proxy is disabled. Edit ', el('code', null, p.server.path || 'the config file'),
+        ' by hand so it only contains supported settings, then click Reload.'),
+    );
+  }
+}
+
+/** Full rebuild of the route editor for the active proxy (structural changes). */
 function renderRoutes() {
-  const s = state();
-  const model = s.model;
+  const p = active();
+  const model = p.model;
   els.enabled.checked = model.enabled;
   els.acceptPp.checked = model.acceptProxyProtocol;
   if (document.activeElement !== els.trusted) els.trusted.value = joinList(model.trustedProxies);
-  els.routesTitle.textContent = serverMode() ? `Routes · ${proxyName(active())}` : 'Routes';
+  els.routesTitle.textContent = `Routes · ${proxyName(p)}`;
 
   els.routes.replaceChildren(
     ...model.routes.map((route, i) => {
@@ -212,7 +399,7 @@ function renderRoutes() {
       const extra = node.querySelector('.extra');
       if (extraKeys.length) {
         extra.hidden = false;
-        if (serverMode()) {
+        if (isServer(p)) {
           extra.classList.add('unsupported');
           extra.textContent = `Unsupported: ${extraKeys.join(', ')}`;
           extra.title = 'Remove these settings from the config file by hand.';
@@ -232,16 +419,16 @@ function renderRoutes() {
 }
 
 function renderBaseNote() {
-  const s = state();
-  els.baseNote.hidden = !s.baseText;
-  if (s.baseText) {
+  const p = active();
+  els.baseNote.hidden = !p.baseText;
+  if (p.baseText) {
     els.baseNote.replaceChildren(
-      `Editing on top of ${s.baseName || 'imported config'} — other settings are preserved. `,
+      `Editing on top of ${p.baseName || 'imported config'} — other settings are preserved. `,
       Object.assign(el('button', 'link', 'Discard base'), {
         type: 'button',
         onclick: () => {
-          s.baseText = '';
-          s.baseName = '';
+          p.baseText = '';
+          p.baseName = '';
           commit(true);
         },
       }),
@@ -251,23 +438,28 @@ function renderBaseNote() {
 
 /** Update everything derived from the models without touching inputs (keeps focus). */
 function renderDerived() {
-  const s = state();
-  const model = s.model;
+  const p = active();
+  const model = p.model;
   els.trustedField.hidden = !model.acceptProxyProtocol && !model.trustedProxies.length;
 
+  const badAddress = p.addresses.some((a) => !normalizeAddress(a));
+  els.proxyAddresses.classList.toggle('invalid', badAddress);
+  els.proxyAddresses.setAttribute('aria-invalid', badAddress);
+
   try {
-    renderedYaml = renderConfigYaml(model, YAML, s.baseText);
+    renderedYaml = renderConfigYaml(model, YAML, p.baseText);
     els.yaml.textContent = renderedYaml;
   } catch (err) {
     renderedYaml = '';
     els.yaml.textContent = `# Could not render: ${err.message}`;
   }
 
-  chain = serverMode() ? analyzeChain(chainInput()) : null;
-  const chainIssues = chain ? chain.issues.filter((i) => i.proxyId === activeId) : [];
+  chain = analyzeChain(chainInput());
+  const chainIssues = chain.issues.filter((i) => i.proxyId === p.id);
 
   const issues = validateModel(model);
   const general = [
+    ...(badAddress ? [{ level: 'error', message: 'The proxy address must be host:port, e.g. 10.0.0.5:25565.' }] : []),
     ...issues.filter((i) => i.routeIndex === null),
     ...chainIssues.filter((i) => i.routeIndex === null),
   ];
@@ -276,12 +468,18 @@ function renderDerived() {
   if (errorCount) {
     els.issues.prepend(issueItem({
       level: 'error',
-      message: `${errorCount} problem${errorCount > 1 ? 's' : ''} to fix before this config can be applied.`,
+      message: `${errorCount} problem${errorCount > 1 ? 's' : ''} to fix before this config can be ${isServer(p) ? 'applied' : 'used'}.`,
     }));
   }
   const trustedErrors = issues.some((i) => i.field === 'trustedProxies');
   els.trusted.classList.toggle('invalid', trustedErrors);
   els.trusted.setAttribute('aria-invalid', trustedErrors);
+
+  // Link selectors are rebuilt below; remember which one had focus.
+  const ae = document.activeElement;
+  const focus = ae?.matches?.('.route-links select') && els.routes.contains(ae)
+    ? { index: ae.closest('.route').dataset.index, key: ae.dataset.linkBackend ?? 'add' }
+    : null;
 
   for (const li of els.routes.querySelectorAll('.route')) {
     const idx = Number(li.dataset.index);
@@ -296,7 +494,12 @@ function renderDerived() {
       input.classList.toggle('warn', !levels.includes('error') && levels.includes('warning'));
       input.setAttribute('aria-invalid', levels.includes('error'));
     }
-    renderRouteLinks(li, model.routes[idx]);
+    renderRouteLinks(li, model.routes[idx], idx);
+  }
+
+  if (focus) {
+    const li = els.routes.querySelector(`.route[data-index="${focus.index}"]`);
+    li?.querySelector(focus.key === 'add' ? '[data-add-link]' : `[data-link-backend="${focus.key}"]`)?.focus();
   }
 
   renderTabs();
@@ -304,90 +507,96 @@ function renderDerived() {
   renderServerStatus();
 }
 
-/** "→ eu-gate" chips under a route whose backend is another connected proxy. */
-function renderRouteLinks(li, route) {
+/**
+ * Under each route: one "backend → [where it leads]" selector per backend,
+ * plus "Send to another proxy…" to add a backend pointing at a proxy.
+ * Only shown when the workspace has other proxies to link to.
+ */
+function renderRouteLinks(li, route, routeIndex) {
   const box = li.querySelector('.route-links');
-  const targets = chain
-    ? [...new Set(route.backends.map((b) => chain.proxyForBackend(b)).filter(Boolean))]
-    : [];
-  box.hidden = targets.length === 0;
-  box.replaceChildren(...(targets.length
-    ? ['Continues in ', ...targets.flatMap((id, k) => {
-      const p = proxies.find((x) => x.id === id);
-      return [k ? ', ' : null, p ? proxyPill(p, { button: true }) : id];
-    })]
-    : []));
+  const me = active();
+  const others = proxies.filter((x) => x.id !== me.id);
+  box.hidden = others.length === 0;
+  if (!others.length) {
+    box.replaceChildren();
+    return;
+  }
+
+  const rows = route.backends.map((backend, j) => {
+    const linked = linkedProxy(route, backend);
+    const target = linked ? byId(linked) : null;
+    const select = el('select', null,
+      option('', 'Game server (end of chain)', { selected: !target }),
+      ...others.map((o) => {
+        const matches = o.addresses.some((a) => normalizeAddress(a) && normalizeAddress(a) === normalizeAddress(backend));
+        return option(o.id, `Proxy: ${proxyName(o)}${matches ? ' (its address)' : ''}`, { selected: target?.id === o.id });
+      }));
+    select.dataset.linkBackend = j;
+    select.setAttribute('aria-label', `Where ${backend} leads`);
+    return el('div', `link-row${target ? ' linked' : ''}`,
+      el('code', null, backend), el('span', 'arrow', '→'), select,
+      target ? proxyPill(target, { button: true }) : null);
+  });
+
+  const add = el('select', 'add-link',
+    option('', '+ Send to another proxy…', { selected: true }),
+    ...others.map((o) => option(o.id, o.addresses.length
+      ? `${proxyName(o)} (${o.addresses[0]})`
+      : `${proxyName(o)} — set its address first`, { disabled: !o.addresses.length })));
+  add.dataset.addLink = '';
+  add.setAttribute('aria-label', `Add a backend that leads to another proxy (route ${routeIndex + 1})`);
+
+  box.replaceChildren(...rows, el('div', 'link-row add', add));
 }
 
 function commit(structural = false) {
-  saveState();
+  const p = active();
+  if (p) p.pristine = false;
+  saveWorkspace();
   if (structural) renderRoutes();
   else renderDerived();
 }
 
-// ---------------------------------------------------------------------------
-// Server mode rendering
-// ---------------------------------------------------------------------------
-
 function chainInput() {
-  return proxies.map((p) => ({ id: p.id, name: proxyName(p), addresses: p.addresses, model: p.state.model }));
+  return proxies.map((p) => ({ id: p.id, name: proxyName(p), addresses: p.addresses, model: p.model }));
 }
 
 function isDirty(p) {
-  return diffModels(p.serverModel ?? createModel(), p.state.model).length > 0;
+  return isServer(p) && diffModels(p.server.serverModel ?? createModel(), p.model).length > 0;
 }
 
 function errorCountFor(p) {
-  const own = validateModel(p.state.model).filter((i) => i.level === 'error').length;
+  const own = validateModel(p.model).filter((i) => i.level === 'error').length;
   const linked = chain ? chain.issues.filter((i) => i.proxyId === p.id && i.level === 'error').length : 0;
   return own + linked;
 }
 
-function renderMode() {
-  const on = serverMode();
-  els.localActions.hidden = on;
-  els.serverActions.hidden = !on;
-  els.tabs.hidden = !on;
-  for (const node of document.querySelectorAll('.server-only')) node.hidden = !on;
-  for (const node of document.querySelectorAll('.local-only')) node.hidden = on;
-  $('#output-title').textContent = on ? 'New config.yml' : 'config.yml';
-
-  const p = active();
-  const unsupported = p ? p.unsupported : [];
-  els.serverBanner.hidden = unsupported.length === 0;
-  if (unsupported.length) {
-    const list = el('ul', null, ...unsupported.map(({ path, message }) => el('li', null, el('code', null, path), ` — ${message}`)));
-    els.serverBanner.replaceChildren(
-      el('strong', null, `${proxyName(p)}: the config file contains settings this editor does not support.`),
-      list,
-      el('p', null, 'Applying changes to this proxy is disabled. Edit ', el('code', null, p.path),
-        ' by hand so it only contains supported settings, then click Reload.'),
-    );
-  }
-}
-
 function renderTabs() {
-  if (!serverMode()) return;
-  els.tabs.replaceChildren(
-    el('div', 'tab-list', ...proxies.map((p) => {
-      const errors = errorCountFor(p);
-      const main = el('button', 'tab-main',
-        el('span', 'tab-name', proxyName(p)),
-        el('span', 'tab-host', new URL(p.baseUrl).host),
-        isDirty(p) ? el('span', 'badge dirty', 'edited') : null,
-        p.unsupported.length ? el('span', 'badge blocked', 'unsupported') : null,
-        errors ? el('span', 'badge error', `${errors} error${errors > 1 ? 's' : ''}`) : null);
-      main.type = 'button';
-      main.dataset.select = p.id;
-      main.setAttribute('aria-current', p.id === activeId ? 'page' : 'false');
-      main.title = `${p.baseUrl}\n${p.path}${p.addresses.length ? `\nReachable at ${p.addresses.join(', ')}` : ''}`;
-      const close = el('button', 'tab-close', '×');
-      close.type = 'button';
-      close.dataset.close = p.id;
-      close.setAttribute('aria-label', `Disconnect ${proxyName(p)}`);
-      return el('div', `tab${p.id === activeId ? ' active' : ''}`, main, close);
-    })),
-  );
+  const tabs = proxies.map((p) => {
+    const errors = errorCountFor(p);
+    const s = p.server;
+    const main = el('button', 'tab-main',
+      el('span', 'tab-name', proxyName(p)),
+      el('span', 'tab-host', s ? serverHost(p) : 'local'),
+      isDirty(p) ? el('span', 'badge dirty', 'edited') : null,
+      s && s.status !== 'ok' ? el('span', 'badge blocked', s.status === 'offline' ? 'unreachable' : 'signed out') : null,
+      s?.unsupported.length ? el('span', 'badge blocked', 'unsupported') : null,
+      errors ? el('span', 'badge error', `${errors} error${errors > 1 ? 's' : ''}`) : null);
+    main.type = 'button';
+    main.dataset.select = p.id;
+    main.setAttribute('aria-current', p.id === activeId ? 'page' : 'false');
+    main.title = [
+      s ? `${s.baseUrl}${s.path ? `\n${s.path}` : ''}` : 'Local config (in this browser)',
+      p.addresses.length ? `Reachable at ${p.addresses.join(', ')}` : null,
+    ].filter(Boolean).join('\n');
+    const close = el('button', 'tab-close', '×');
+    close.type = 'button';
+    close.dataset.close = p.id;
+    close.title = `Remove ${proxyName(p)} from the workspace`;
+    close.setAttribute('aria-label', close.title);
+    return el('div', `tab${p.id === activeId ? ' active' : ''}`, main, close);
+  });
+  els.tabs.replaceChildren(el('div', 'tab-list', ...tabs));
 }
 
 function renderChainPanel() {
@@ -395,37 +604,32 @@ function renderChainPanel() {
   els.chainPanel.hidden = !show;
   if (!show) return;
 
-  const byId = new Map(proxies.map((p) => [p.id, p]));
   const errors = chain.issues.filter((i) => i.level === 'error').length;
   const warnings = chain.issues.length - errors;
-  els.chainSummary.textContent = `${proxies.length} proxies · ${chain.links.length} link${chain.links.length === 1 ? '' : 's'}`
+  const n = chain.links.length;
+  els.chainSummary.textContent = `${proxies.length} proxies · ${n} link${n === 1 ? '' : 's'}`
     + (errors ? ` · ${errors} error${errors > 1 ? 's' : ''}` : '')
     + (warnings ? ` · ${warnings} warning${warnings > 1 ? 's' : ''}` : '')
-    + (!errors && !warnings ? ' · no problems found' : '');
-  els.chainSummary.className = `chain-summary ${errors ? 'error' : warnings ? 'warning' : 'ok'}`;
+    + (n && !errors && !warnings ? ' · no problems found' : '');
+  els.chainSummary.className = `chain-summary ${errors ? 'error' : warnings ? 'warning' : n ? 'ok' : ''}`;
 
-  const notes = proxies
-    .filter((p) => !p.addresses.length)
-    .map((p) => ({
-      level: 'warning',
-      message: `${proxyName(p)} has no advertised address, so other proxies can't be linked to it. `
-        + 'Start its server with --address host:port.',
-    }));
   els.chainIssues.replaceChildren(
+    ...(n ? [] : [issueItem({
+      level: 'info',
+      message: 'No links yet. Under a route, choose which proxy a backend leads to, or use "+ Send to another proxy…".',
+    })]),
     ...chain.issues.map((i) => {
-      const p = byId.get(i.proxyId);
-      const where = el('button', 'link', `${proxyName(p)}${i.routeIndex == null ? '' : ` · route ${i.routeIndex + 1}`}`);
+      const where = el('button', 'link', `${proxyName(byId(i.proxyId))}${i.routeIndex == null ? '' : ` · route ${i.routeIndex + 1}`}`);
       where.type = 'button';
       where.dataset.proxy = i.proxyId;
       if (i.routeIndex != null) where.dataset.route = i.routeIndex;
       return el('li', `issue ${i.level}`, where, `: ${i.message}`);
     }),
-    ...notes.map(issueItem),
   );
 
   const errorAt = new Set(chain.issues.filter((i) => i.level === 'error').map((i) => `${i.proxyId}|${i.routeIndex}`));
   const routeNode = (node) => {
-    const p = byId.get(node.proxyId);
+    const p = byId(node.proxyId);
     const line = el('button', `tree-route${errorAt.has(`${node.proxyId}|${node.routeIndex}`) ? ' error' : ''}`,
       el('span', 'tree-index', `#${node.routeIndex + 1}`),
       el('span', 'tree-hosts', node.route.hosts.join(', ') || '(no host)'),
@@ -436,8 +640,7 @@ function renderChainPanel() {
     line.title = `Edit ${proxyName(p)} route ${node.routeIndex + 1}`;
     const hops = el('ul', 'tree-hops', ...node.backends.map((b) => {
       if (!b.proxyId) return el('li', 'hop', '→ ', el('code', null, b.backend));
-      const target = byId.get(b.proxyId);
-      return el('li', 'hop', '→ ', proxyPill(target, { button: true }), ' ', el('code', 'muted', b.backend),
+      return el('li', 'hop', '→ ', proxyPill(byId(b.proxyId), { button: true }), ' ', el('code', 'muted', b.backend),
         b.cycle ? el('span', 'badge error', 'loop') : null,
         b.children?.length
           ? el('ul', 'tree-routes', ...b.children.map((c) => el('li', null, routeNode(c))))
@@ -446,40 +649,60 @@ function renderChainPanel() {
     return el('div', 'tree-node', line, hops);
   };
   els.chainTree.replaceChildren(...chain.tree.map((entry) => el('div', 'tree-entry',
-    el('div', 'tree-entry-head', proxyPill(byId.get(entry.proxyId), { button: true }), el('span', 'muted', 'entry')),
+    el('div', 'tree-entry-head', proxyPill(byId(entry.proxyId), { button: true }), el('span', 'muted', 'entry')),
     entry.routes.length
-      ? el('ul', 'tree-routes', ...entry.routes.map((n) => el('li', null, routeNode(n))))
+      ? el('ul', 'tree-routes', ...entry.routes.map((node) => el('li', null, routeNode(node))))
       : el('p', 'hint', 'No routes.'))));
 }
 
 function renderServerStatus() {
-  const p = active();
-  if (!p) return;
-  const dirtyCount = proxies.filter(isDirty).length;
-  const blocked = p.unsupported.length > 0;
-  const dirty = isDirty(p);
-  els.serverStatus.className = `status server-only ${blocked ? 'blocked' : dirty ? 'dirty' : 'clean'}`;
-  let text = blocked
-    ? 'Apply disabled for this proxy: its config file has unsupported settings.'
-    : dirty
-      ? 'Unsaved changes. The preview below is exactly what will be written.'
-      : p.exists ? 'In sync with the file on the server.' : 'The config file does not exist yet.';
-  if (dirtyCount > (dirty ? 1 : 0)) text += ` ${dirtyCount} prox${dirtyCount === 1 ? 'y has' : 'ies have'} unsaved changes in total.`;
-  els.serverStatus.textContent = text;
+  const servers = proxies.filter(isServer);
+  const dirtyCount = servers.filter(isDirty).length;
   els.reviewBtn.textContent = dirtyCount > 1 ? `Review & apply ${dirtyCount} proxies…` : 'Review & apply…';
-  els.reviewBtn.disabled = proxies.filter(isDirty).some((x) => x.unsupported.length) || (!dirtyCount && blocked);
+
+  const p = active();
+  if (!isServer(p)) return;
+  const s = p.server;
+  const blocked = s.unsupported.length > 0;
+  const dirty = isDirty(p);
+  els.serverStatus.className = `status server-only ${blocked || s.status !== 'ok' ? 'blocked' : dirty ? 'dirty' : 'clean'}`;
+  let text;
+  if (s.status === 'offline') text = `Could not reach the server${s.error ? `: ${s.error}` : ''}. Your edits are kept in this browser.`;
+  else if (s.status !== 'ok') text = 'Not signed in. Your edits are kept in this browser; sign in to reload or apply.';
+  else if (blocked) text = 'Apply disabled for this proxy: its config file has unsupported settings.';
+  else if (dirty) text = 'Unapplied changes. The preview below is exactly what will be written.';
+  else text = s.exists ? 'In sync with the file on the server.' : 'The config file does not exist yet.';
+  if (dirtyCount > (dirty ? 1 : 0)) text += ` ${dirtyCount} server${dirtyCount === 1 ? ' has' : 's have'} unapplied changes in total.`;
+  els.serverStatus.textContent = text;
+  els.reviewBtn.disabled = servers.filter(isDirty).some((x) => x.server.unsupported.length) || (!dirtyCount && blocked);
 }
 
 function selectProxy(id, routeIndex = null) {
-  if (!proxies.some((p) => p.id === id)) return;
+  if (!byId(id)) return;
   activeId = id;
-  renderMode();
-  renderRoutes();
+  saveWorkspace();
+  renderAll();
   if (routeIndex != null) {
     const li = els.routes.children[routeIndex];
     li?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     li?.querySelector('[data-field="hosts"]')?.focus({ preventScroll: true });
   }
+}
+
+function addProxy(p) {
+  proxies.push(p);
+  activeId = p.id;
+  saveWorkspace();
+  renderAll();
+}
+
+function removeProxy(id) {
+  proxies = proxies.filter((p) => p.id !== id);
+  pruneAllLinks();
+  if (!proxies.length) proxies.push(localProxy({ name: 'Proxy 1' }));
+  if (!byId(activeId)) activeId = proxies[0].id;
+  saveWorkspace();
+  renderAll();
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +718,9 @@ class ApiError extends Error {
   }
 }
 
+/** `conn` is { baseUrl, auth } (a proxy's `server` object works). */
 async function api(conn, method, path, body) {
+  if (!conn.auth) throw new ApiError('Not signed in.', { status: 401 });
   const headers = { 'X-Requested-With': 'fetch', Authorization: conn.auth };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res;
@@ -542,63 +767,79 @@ function normalizeBaseUrl(input) {
   return url.href;
 }
 
-function snapshotFields(snap) {
-  return {
-    name: snap.proxy?.name || '',
-    addresses: Array.isArray(snap.proxy?.addresses) ? snap.proxy.addresses : [],
+/** Take the server's view of the file. With `replaceModel`, also reset the working copy to it. */
+function applySnapshot(p, snap, { replaceModel }) {
+  Object.assign(p.server, {
     path: snap.path,
     exists: snap.exists,
     revision: snap.revision,
     unsupported: snap.unsupported || [],
     serverModel: snap.model ? cloneModel(snap.model) : null,
-  };
+  });
+  if (replaceModel) p.model = carryLinks(p.model, cloneModel(p.server.serverModel ?? createModel()));
 }
 
-/** Connect (or re-authenticate) to a server. Returns the proxy entry. */
-async function connect(baseUrl, auth, username) {
-  const conn = { baseUrl, auth };
-  const snap = await api(conn, 'GET', 'api/config');
-  const existing = proxies.find((p) => p.id === baseUrl);
-  if (existing) {
-    // Re-authenticating: keep the edits in progress *and* the revision they
-    // were based on, so a file changed in the meantime is still detected.
-    Object.assign(existing, { auth, username });
+/**
+ * A server proxy we already know about answered again (startup or sign-in).
+ * Unapplied edits are kept together with the revision they were based on,
+ * so a file changed in the meantime is still caught at review time.
+ */
+function syncSnapshot(p, snap) {
+  if (!isDirty(p)) {
+    applySnapshot(p, snap, { replaceModel: true });
+  } else if (snap.revision === p.server.revision) {
+    applySnapshot(p, snap, { replaceModel: false });
   } else {
-    const fields = snapshotFields(snap);
-    proxies.push({
-      id: baseUrl,
-      baseUrl,
-      auth,
-      username,
-      ...fields,
-      state: { model: cloneModel(fields.serverModel ?? createModel()), baseText: '', baseName: '' },
-    });
-    activeId = baseUrl;
+    Object.assign(p.server, { path: snap.path, unsupported: snap.unsupported || [] });
+    toast(`${proxyName(p)}: the config file changed on the server after you started editing. `
+      + 'Reload to start from the new file.', true);
   }
-  saveSession();
-  rememberServer(baseUrl, username);
-  renderMode();
-  renderRoutes();
-  return proxies.find((p) => p.id === baseUrl);
 }
 
-function disconnect(id) {
-  proxies = proxies.filter((p) => p.id !== id);
-  if (activeId === id) activeId = proxies[0]?.id ?? null;
-  saveSession();
-  renderMode();
-  renderRoutes();
+/** Connect to a server: adds a proxy, or signs in to one already in the workspace. */
+async function connectServer(baseUrl, auth, username) {
+  const snap = await api({ baseUrl, auth }, 'GET', 'api/config');
+  let p = proxies.find((x) => x.server?.baseUrl === baseUrl);
+  if (p) {
+    Object.assign(p.server, { auth, username, status: 'ok', error: '' });
+    syncSnapshot(p, snap);
+    activeId = p.id;
+  } else {
+    p = {
+      id: newId(),
+      name: snap.proxy?.name || new URL(baseUrl).host,
+      addresses: Array.isArray(snap.proxy?.addresses) ? [...snap.proxy.addresses] : [],
+      kind: 'server',
+      model: createModel(),
+      baseText: '',
+      baseName: '',
+      server: { baseUrl, username, auth, status: 'ok', error: '' },
+    };
+    applySnapshot(p, snap, { replaceModel: true });
+    // A server replaces the untouched example proxy a first-time visitor starts with.
+    if (proxies.length === 1 && proxies[0].pristine) proxies = [];
+    proxies.push(p);
+    activeId = p.id;
+  }
+  storeAuth(baseUrl, auth, username);
+  rememberServer(baseUrl, username);
+  saveWorkspace();
+  renderAll();
+  return p;
 }
 
 async function reloadFromServer() {
   const p = active();
-  if (isDirty(p) && !confirm(`Discard your unsaved changes to ${proxyName(p)} and reload its config?`)) return;
+  if (!isServer(p)) return;
+  if (p.server.status !== 'ok') {
+    openConnectDialog(p);
+    return;
+  }
+  if (isDirty(p) && !confirm(`Discard your unapplied changes to ${proxyName(p)} and reload its config?`)) return;
   try {
-    const fields = snapshotFields(await api(p, 'GET', 'api/config'));
-    Object.assign(p, fields);
-    p.state = { model: cloneModel(fields.serverModel ?? createModel()), baseText: '', baseName: '' };
-    renderMode();
-    renderRoutes();
+    applySnapshot(p, await api(p.server, 'GET', 'api/config'), { replaceModel: true });
+    saveWorkspace();
+    renderAll();
     toast(`Reloaded ${proxyName(p)}`);
   } catch (err) {
     handleApiError(err, p);
@@ -607,7 +848,10 @@ async function reloadFromServer() {
 
 function handleApiError(err, p) {
   if (err.status === 401) {
-    toast(`${proxyName(p)}: session expired. Please sign in again.`, true);
+    Object.assign(p.server, { auth: null, status: 'signed-out' });
+    storeAuth(p.server.baseUrl, null);
+    renderAll();
+    toast(`${proxyName(p)}: please sign in again.`, true);
     openConnectDialog(p);
   } else {
     toast(`${proxyName(p)}: ${err.message}`, true);
@@ -623,15 +867,14 @@ let reauthTarget = null;
 function openConnectDialog(p = null) {
   reauthTarget = p;
   els.connectError.hidden = true;
-  els.connectTitle.textContent = p ? `Sign in to ${proxyName(p)}` : serverMode() ? 'Add proxy' : 'Connect to server';
+  els.connectTitle.textContent = p ? `Sign in to ${proxyName(p)}` : 'Connect to server';
   els.connectUrl.readOnly = Boolean(p);
-  const recent = recentServers();
-  els.recentServers.replaceChildren(...recent.map((r) => Object.assign(document.createElement('option'), { value: r.baseUrl })));
+  els.recentServers.replaceChildren(...recentServers().map((r) => option(r.baseUrl, r.baseUrl)));
   if (p) {
-    els.connectUrl.value = p.baseUrl;
-    els.connectUser.value = p.username || els.connectUser.value;
+    els.connectUrl.value = p.server.baseUrl;
+    els.connectUser.value = p.server.username || els.connectUser.value;
   } else {
-    const unconnected = (url) => url && !proxies.some((x) => x.id === url);
+    const unconnected = (url) => url && !proxies.some((x) => x.server?.baseUrl === url);
     els.connectUrl.value = unconnected(sameOriginBase) ? sameOriginBase : '';
   }
   els.connectPass.value = '';
@@ -651,16 +894,8 @@ els.connectUrl.addEventListener('change', () => {
 });
 
 $('#btn-connect').addEventListener('click', () => openConnectDialog());
-$('#btn-add-proxy').addEventListener('click', () => openConnectDialog());
+els.signIn.addEventListener('click', () => openConnectDialog(active()));
 $('#connect-cancel').addEventListener('click', () => els.connectDialog.close());
-$('#btn-disconnect').addEventListener('click', () => {
-  if (proxies.some(isDirty) && !confirm('Disconnect from all proxies and discard unsaved changes?')) return;
-  proxies = [];
-  activeId = null;
-  saveSession();
-  renderMode();
-  renderRoutes();
-});
 
 els.connectForm.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -673,18 +908,19 @@ els.connectForm.addEventListener('submit', async (e) => {
     els.connectError.hidden = false;
     return;
   }
-  if (!reauthTarget && proxies.some((p) => p.id === baseUrl)) {
-    els.connectError.textContent = 'Already connected to this server.';
+  const existing = proxies.find((x) => x.server?.baseUrl === baseUrl);
+  if (!reauthTarget && existing?.server.status === 'ok') {
+    els.connectError.textContent = `This server is already in the workspace as ${proxyName(existing)}.`;
     els.connectError.hidden = false;
     return;
   }
   els.connectSubmit.disabled = true;
   try {
     const user = els.connectUser.value;
-    const p = await connect(baseUrl, basicAuth(user, els.connectPass.value), user);
+    const p = await connectServer(baseUrl, basicAuth(user, els.connectPass.value), user);
     els.connectPass.value = '';
     els.connectDialog.close();
-    toast(reauthTarget ? `Signed in to ${proxyName(p)}` : `Connected to ${proxyName(p)}`);
+    toast(existing ? `Signed in to ${proxyName(p)}` : `Connected to ${proxyName(p)}`);
   } catch (err) {
     els.connectError.textContent = err.message;
     els.connectError.hidden = false;
@@ -694,24 +930,31 @@ els.connectForm.addEventListener('submit', async (e) => {
 });
 
 // ---------------------------------------------------------------------------
-// Review & apply (all edited proxies at once)
+// Review & apply (all edited server proxies at once)
 // ---------------------------------------------------------------------------
 
 let pendingReview = null;
 
 async function openReview() {
   let targets = proxies.filter(isDirty);
-  if (!targets.length) targets = [active()];
+  if (!targets.length && isServer(active())) targets = [active()];
+  if (!targets.length) return;
+  const signedOut = targets.find((p) => p.server.status !== 'ok');
+  if (signedOut) {
+    toast(`Sign in to ${proxyName(signedOut)} first.`, true);
+    selectProxy(signedOut.id);
+    openConnectDialog(signedOut);
+    return;
+  }
   els.reviewBtn.disabled = true;
   try {
     const currentChain = analyzeChain(chainInput());
-    const order = downstreamFirst(targets.map((p) => p.id), currentChain.links)
-      .map((id) => targets.find((p) => p.id === id));
+    const order = downstreamFirst(targets.map((p) => p.id), currentChain.links).map(byId);
     const items = await Promise.all(order.map(async (p) => {
-      const model = modelToInput(p.state.model);
+      const model = modelToInput(p.model);
       try {
-        const preview = await api(p, 'POST', 'api/config/preview', { model, revision: p.revision });
-        return { proxy: p, model, revision: p.revision, preview };
+        const preview = await api(p.server, 'POST', 'api/config/preview', { model, revision: p.server.revision });
+        return { proxy: p, model, revision: p.server.revision, preview };
       } catch (err) {
         err.proxy = p;
         throw err;
@@ -770,7 +1013,7 @@ function renderChange(change) {
 
 function renderProxyReview({ proxy: p, preview }) {
   const section = el('section', 'review-proxy');
-  section.append(el('h3', 'review-proxy-head', proxyPill(p), ' ', el('span', 'muted', new URL(p.baseUrl).host)));
+  section.append(el('h3', 'review-proxy-head', proxyPill(p), ' ', el('span', 'muted', serverHost(p))));
   section.append(el('p', 'hint',
     preview.exists ? 'Overwrites ' : 'Creates ',
     el('code', null, preview.path),
@@ -834,8 +1077,7 @@ function renderReview(items, chainIssues) {
   const chainErrors = chainIssues.filter((i) => i.level === 'error');
   const chainWarnings = chainIssues.filter((i) => i.level === 'warning');
   if (chainIssues.length) {
-    const byId = new Map(proxies.map((p) => [p.id, p]));
-    const describe = (i) => `${proxyName(byId.get(i.proxyId))}${i.routeIndex == null ? '' : ` route ${i.routeIndex + 1}`}: ${i.message}`;
+    const describe = (i) => `${proxyName(byId(i.proxyId))}${i.routeIndex == null ? '' : ` route ${i.routeIndex + 1}`}: ${i.message}`;
     body.push(el('section', 'review-proxy',
       el('h3', null, 'Proxy chain'),
       chainErrors.length ? el('h4', null, 'Cannot apply') : null,
@@ -859,8 +1101,8 @@ async function applyReview() {
   for (const item of pendingReview.items) {
     const p = item.proxy;
     try {
-      const res = await api(p, 'PUT', 'api/config', { model: item.model, revision: item.revision });
-      Object.assign(p, {
+      const res = await api(p.server, 'PUT', 'api/config', { model: item.model, revision: item.revision });
+      Object.assign(p.server, {
         revision: res.revision,
         exists: true,
         unsupported: [],
@@ -872,13 +1114,15 @@ async function applyReview() {
       break;
     }
   }
+  const attempted = new Set([...written, failure?.proxy]);
+  const skipped = pendingReview.items.map((i) => i.proxy).filter((p) => !attempted.has(p));
   pendingReview = null;
-  renderMode();
-  renderDerived();
+  saveWorkspace();
+  renderAll();
 
   if (!failure) {
     els.reviewDialog.close();
-    toast(written.length > 1 ? `Wrote ${written.length} config files` : `Config written to ${written[0].path}`);
+    toast(written.length > 1 ? `Wrote ${written.length} config files` : `Config written to ${written[0].server.path}`);
     return;
   }
   const { proxy: p, err } = failure;
@@ -886,12 +1130,11 @@ async function applyReview() {
     ? ` ${err.details.map((d) => (typeof d === 'string' ? d : d.path ? `${d.path}: ${d.message}` : d.message)).join('; ')}`
     : '';
   const done = written.length ? `Written: ${written.map(proxyName).join(', ')}. ` : 'Nothing was written. ';
-  const skipped = proxies.filter((x) => isDirty(x) && x !== p);
   els.reviewError.textContent = `${done}Failed on ${proxyName(p)}: ${err.message}${details}`
     + (skipped.length ? ` Not attempted: ${skipped.map(proxyName).join(', ')}.` : '')
     + ' Fix the problem and review again.';
   els.reviewError.hidden = false;
-  if (err.status === 401) openConnectDialog(p);
+  if (err.status === 401) handleApiError(err, p);
 }
 
 els.reviewBtn.addEventListener('click', openReview);
@@ -899,16 +1142,18 @@ $('#review-cancel').addEventListener('click', () => els.reviewDialog.close());
 els.reviewApply.addEventListener('click', applyReview);
 $('#btn-reload').addEventListener('click', reloadFromServer);
 
-window.addEventListener('beforeunload', (e) => {
-  if (proxies.some(isDirty)) e.preventDefault();
-});
-
-// Tabs, proxy pills and chain-tree entries all navigate between proxies.
+// Tabs, proxy pills, chain issues and tree entries all navigate between proxies.
 document.addEventListener('click', (e) => {
   const close = e.target.closest('[data-close]');
   if (close) {
-    const p = proxies.find((x) => x.id === close.dataset.close);
-    if (p && (!isDirty(p) || confirm(`Disconnect ${proxyName(p)} and discard its unsaved changes?`))) disconnect(p.id);
+    const p = byId(close.dataset.close);
+    if (!p) return;
+    const linkedFrom = proxies.filter((x) => x !== p && x.model.routes.some((r) => Object.values(r.targets || {}).includes(p.id)));
+    const lines = [`Remove ${proxyName(p)} from the workspace?`];
+    if (isServer(p)) lines.push(isDirty(p) ? 'Its unapplied changes are discarded. The file on the server is not changed.' : 'The file on the server is not changed.');
+    else if (p.model.routes.length) lines.push('Its routes are deleted from this browser. Download its config.yml first if you need it.');
+    if (linkedFrom.length) lines.push(`Links to it from ${linkedFrom.map(proxyName).join(', ')} are removed.`);
+    if (confirm(lines.join('\n\n'))) removeProxy(p.id);
     return;
   }
   const target = e.target.closest('[data-select], [data-proxy]');
@@ -919,12 +1164,49 @@ document.addEventListener('click', (e) => {
 });
 
 // ---------------------------------------------------------------------------
-// Import (local mode)
+// Workspace actions
+// ---------------------------------------------------------------------------
+
+$('#btn-add-local').addEventListener('click', () => {
+  addProxy(localProxy({ name: nextProxyName() }));
+  els.proxyName.focus();
+  els.proxyName.select();
+});
+
+$('#btn-export-workspace').addEventListener('click', () => {
+  const data = { format: WORKSPACE_FORMAT, version: 1, activeId, proxies: proxies.map(serializeProxy) };
+  download(`${JSON.stringify(data, null, 2)}\n`, 'gate-workspace.json', 'application/json');
+});
+
+els.workspaceInput.addEventListener('change', async () => {
+  const file = els.workspaceInput.files[0];
+  els.workspaceInput.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (data?.format !== WORKSPACE_FORMAT) throw new Error('not a workspace file saved by this editor');
+    const list = reviveWorkspace(data);
+    if (!list.length) throw new Error('the workspace has no proxies');
+    if (!confirm(`Replace the current workspace (${proxies.length} prox${proxies.length === 1 ? 'y' : 'ies'}) with ${file.name} (${list.length})?`)) return;
+    proxies = list;
+    activeId = list.some((p) => p.id === data.activeId) ? data.activeId : list[0].id;
+    saveWorkspace();
+    renderAll();
+    await reconnectServers();
+    toast(`Loaded ${file.name}`);
+  } catch (err) {
+    toast(`Could not load ${file.name}: ${err.message}`, true);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Import into a local proxy
 // ---------------------------------------------------------------------------
 
 function importText(text, name) {
+  const p = active();
   const model = parseConfigYaml(text, YAML); // throws on invalid input
-  Object.assign(local, { model, baseText: text, baseName: name });
+  Object.assign(p, { model: carryLinks(p.model, model), baseText: text, baseName: name });
   commit(true);
 }
 
@@ -934,7 +1216,7 @@ els.fileInput.addEventListener('change', async () => {
   if (!file) return;
   try {
     importText(await file.text(), file.name);
-    toast(`Loaded ${file.name}`);
+    toast(`Loaded ${file.name} into ${proxyName(active())}`);
   } catch (err) {
     toast(`Could not load ${file.name}: ${err.message}`, true);
   }
@@ -958,8 +1240,9 @@ $('#paste-load').addEventListener('click', () => {
 });
 
 $('#btn-new').addEventListener('click', () => {
-  if (local.model.routes.length && !confirm('Start a new config? Current routes will be cleared.')) return;
-  Object.assign(local, { model: createModel(), baseText: '', baseName: '' });
+  const p = active();
+  if (p.model.routes.length && !confirm(`Clear all routes of ${proxyName(p)}?`)) return;
+  Object.assign(p, { model: createModel(), baseText: '', baseName: '' });
   commit(true);
 });
 
@@ -967,23 +1250,34 @@ $('#btn-new').addEventListener('click', () => {
 // Editing
 // ---------------------------------------------------------------------------
 
+els.proxyName.addEventListener('input', () => {
+  active().name = els.proxyName.value;
+  els.routesTitle.textContent = `Routes · ${proxyName(active())}`;
+  commit();
+});
+
+els.proxyAddresses.addEventListener('input', () => {
+  active().addresses = splitList(els.proxyAddresses.value);
+  commit();
+});
+
 els.enabled.addEventListener('change', () => {
-  state().model.enabled = els.enabled.checked;
+  active().model.enabled = els.enabled.checked;
   commit();
 });
 
 els.acceptPp.addEventListener('change', () => {
-  state().model.acceptProxyProtocol = els.acceptPp.checked;
+  active().model.acceptProxyProtocol = els.acceptPp.checked;
   commit();
 });
 
 els.trusted.addEventListener('input', () => {
-  state().model.trustedProxies = splitList(els.trusted.value);
+  active().model.trustedProxies = splitList(els.trusted.value);
   commit();
 });
 
 $('#btn-add').addEventListener('click', () => {
-  state().model.routes.push(createRoute());
+  active().model.routes.push(createRoute());
   commit(true);
   els.routes.querySelector('.route:last-of-type [data-field="hosts"]')?.focus();
 });
@@ -992,17 +1286,53 @@ els.routes.addEventListener('input', (e) => {
   const li = e.target.closest('.route');
   const field = e.target.dataset.field;
   if (!li || !field) return;
-  const route = state().model.routes[Number(li.dataset.index)];
-  if (field === 'proxyProtocol') route.proxyProtocol = e.target.checked;
-  else route[field] = splitList(e.target.value);
+  const route = active().model.routes[Number(li.dataset.index)];
+  if (field === 'proxyProtocol') {
+    route.proxyProtocol = e.target.checked;
+  } else if (field === 'backends') {
+    const before = route.backends;
+    const after = splitList(e.target.value);
+    // Editing a backend in place (same count) keeps its link.
+    if (before.length === after.length) {
+      const targets = {};
+      before.forEach((b, i) => {
+        const id = linkedProxy(route, b);
+        if (id) targets[targetKey(after[i])] = id;
+      });
+      route.targets = targets;
+    }
+    route.backends = after;
+    pruneLinks(route);
+  } else {
+    route[field] = splitList(e.target.value);
+  }
   commit();
+});
+
+els.routes.addEventListener('change', (e) => {
+  const li = e.target.closest('.route');
+  if (!li || e.target.tagName !== 'SELECT') return;
+  const route = active().model.routes[Number(li.dataset.index)];
+  if (e.target.dataset.linkBackend != null) {
+    const backend = route.backends[Number(e.target.dataset.linkBackend)];
+    setLink(route, backend, e.target.value || null);
+    commit();
+  } else if (e.target.dataset.addLink != null && e.target.value) {
+    const target = byId(e.target.value);
+    const address = target?.addresses[0];
+    if (!address) return;
+    if (!route.backends.some((b) => targetKey(b) === targetKey(address))) route.backends.push(address);
+    const existing = route.backends.find((b) => targetKey(b) === targetKey(address));
+    setLink(route, existing, target.id);
+    commit(true);
+  }
 });
 
 els.routes.addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-act]');
   if (!btn) return;
   const i = Number(btn.closest('.route').dataset.index);
-  const routes = state().model.routes;
+  const routes = active().model.routes;
   const act = btn.dataset.act;
   if (act === 'remove') routes.splice(i, 1);
   if (act === 'up' && i > 0) [routes[i - 1], routes[i]] = [routes[i], routes[i - 1]];
@@ -1016,6 +1346,20 @@ els.routes.addEventListener('click', (e) => {
 // Export
 // ---------------------------------------------------------------------------
 
+function download(text, filename, type) {
+  const blob = new Blob([text], { type });
+  const a = Object.assign(document.createElement('a'), {
+    href: URL.createObjectURL(blob),
+    download: filename,
+  });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function slug(name) {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'proxy';
+}
+
 $('#btn-copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(renderedYaml);
@@ -1026,13 +1370,8 @@ $('#btn-copy').addEventListener('click', async () => {
 });
 
 $('#btn-download').addEventListener('click', () => {
-  const blob = new Blob([renderedYaml], { type: 'text/yaml' });
-  const a = Object.assign(document.createElement('a'), {
-    href: URL.createObjectURL(blob),
-    download: 'config.yml',
-  });
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  const p = active();
+  download(renderedYaml, proxies.length > 1 ? `${slug(proxyName(p))}.config.yml` : 'config.yml', 'text/yaml');
 });
 
 // ---------------------------------------------------------------------------
@@ -1064,19 +1403,33 @@ async function detectSameOriginBackend() {
   }
 }
 
+/** Sign back in to servers we have credentials for in this tab session. */
+async function reconnectServers() {
+  const servers = proxies.filter(isServer);
+  await Promise.allSettled(servers.map(async (p) => {
+    const saved = storedAuth(p.server.baseUrl);
+    if (!saved) return;
+    p.server.auth = saved.auth;
+    try {
+      syncSnapshot(p, await api(p.server, 'GET', 'api/config'));
+      Object.assign(p.server, { status: 'ok', error: '' });
+    } catch (err) {
+      p.server.auth = err.status === 401 ? null : p.server.auth;
+      Object.assign(p.server, { status: err.status ? 'signed-out' : 'offline', error: err.status ? '' : err.message });
+    }
+  }));
+  saveWorkspace();
+  renderAll();
+}
+
 async function init() {
-  renderMode();
-  renderRoutes();
+  const ws = loadWorkspace();
+  proxies = ws.list;
+  activeId = ws.activeId;
+  renderAll();
   sameOriginBase = await detectSameOriginBackend();
-  const saved = loadSession();
-  const results = await Promise.allSettled(saved.map((s) => connect(s.baseUrl, s.auth, s.username)));
-  const failed = results.filter((r) => r.status === 'rejected');
-  if (failed.length) {
-    saveSession();
-    toast(`Could not reconnect to ${failed.length} server${failed.length > 1 ? 's' : ''}: ${failed[0].reason.message}`, true);
-  }
-  if (saved[0] && proxies.some((p) => p.id === saved[0].baseUrl)) selectProxy(saved[0].baseUrl);
-  if (!serverMode() && sameOriginBase) openConnectDialog();
+  await reconnectServers();
+  if (sameOriginBase && !proxies.some((p) => p.server?.baseUrl === sameOriginBase)) openConnectDialog();
 }
 
 init();

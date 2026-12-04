@@ -28,7 +28,8 @@
  *       hosts: string[],
  *       backends: string[],
  *       proxyProtocol: boolean,
- *       extra: object   // any other route keys (cachePingTTL, fallback, ...) kept as-is
+ *       extra: object,  // any other route keys (cachePingTTL, fallback, ...) kept as-is
+ *       targets?: object // editor-only chain links, never written (see gate-lite-chain.js)
  *     }]
  *   }
  */
@@ -79,7 +80,20 @@ export function createRoute(init = {}) {
     backends: splitList(init.backends ?? init.backend),
     proxyProtocol: Boolean(init.proxyProtocol),
     extra: isPlainObject(init.extra) ? clone(init.extra) : {},
+    // Editor-only metadata, never written to config.yml: which backends lead
+    // into another proxy of a chain ({ normalized backend: proxy id }).
+    // See gate-lite-chain.js.
+    targets: cleanTargets(init.targets),
   };
+}
+
+function cleanTargets(targets) {
+  const out = {};
+  if (!isPlainObject(targets)) return out;
+  for (const [backend, id] of Object.entries(targets)) {
+    if (typeof id === 'string' && id) out[backend] = id;
+  }
+  return out;
 }
 
 /**

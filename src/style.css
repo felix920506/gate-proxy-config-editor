@@ -90,7 +90,13 @@ button.link {
   border: 0; padding: 0; background: none; color: var(--accent-strong);
   text-decoration: underline; font-size: inherit;
 }
-:is(button, .button, input, textarea, pre):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.small, .button.small { padding: 3px 10px; font-size: 0.8rem; }
+select {
+  font: inherit; font-size: 0.8rem; padding: 3px 6px; max-width: 100%;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: var(--text);
+}
+:is(button, .button, input, textarea, pre, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Layout */
 .layout {
@@ -172,6 +178,7 @@ input.warn { border-color: var(--warn); }
 .issue { padding: 5px 10px; border-radius: 6px; font-size: 0.8rem; }
 .issue.error { background: var(--error-bg); color: var(--danger); }
 .issue.warning { background: var(--warn-bg); color: var(--warn); }
+.issue.info { background: var(--surface-2); color: var(--muted); }
 .error-text { color: var(--danger); font-size: 0.85rem; }
 
 /* YAML output */
@@ -258,7 +265,12 @@ dialog textarea { resize: vertical; margin-bottom: 10px; }
   border: 1px solid var(--border); border-radius: var(--radius);
 }
 
-/* Proxy tabs (server mode) */
+.meta-grid { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
+.source { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.8rem; }
+.source > .muted:first-child { margin-right: auto; }
+@media (max-width: 560px) { .meta-grid { grid-template-columns: 1fr; } }
+
+/* Proxy tabs */
 .proxy-tabs {
   background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 0 24px; overflow-x: auto;
@@ -298,7 +310,14 @@ button.proxy-pill:hover { background: var(--accent-strong); }
 .muted { color: var(--muted); }
 code.muted { font-size: 0.78rem; }
 
-.route-links { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.8rem; color: var(--muted); }
+.route-links {
+  display: grid; gap: 6px; padding: 8px 10px; font-size: 0.8rem;
+  border-radius: 8px; background: var(--surface-2);
+}
+.link-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+.link-row code { overflow-wrap: anywhere; }
+.link-row .arrow { color: var(--muted); }
+.link-row.linked select { border-color: var(--accent); }
 .route.has-error { border-color: var(--danger); }
 
 /* Chain overview */
